@@ -89,7 +89,8 @@ pub mod ffi {
                 ironrdp::cliprdr::backend::ClipboardMessage::SendInitiateCopy(_) => {
                     ClipboardMessageType::SendInitiateCopy
                 }
-                ironrdp::cliprdr::backend::ClipboardMessage::SendInitiateFileCopy(_) => {
+                ironrdp::cliprdr::backend::ClipboardMessage::SendInitiateFileCopy(_)
+                | ironrdp::cliprdr::backend::ClipboardMessage::SendInitiateFileCopyWithFormats { .. } => {
                     ClipboardMessageType::SendInitiateFileCopy
                 }
                 ironrdp::cliprdr::backend::ClipboardMessage::SendFormatData(_) => ClipboardMessageType::SendFormatData,

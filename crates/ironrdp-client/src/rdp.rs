@@ -6125,6 +6125,7 @@ fn process_clipboard_message(
     let needs_ready = matches!(
         event,
         ClipboardMessage::SendInitiateFileCopy(_)
+            | ClipboardMessage::SendInitiateFileCopyWithFormats { .. }
             | ClipboardMessage::SendFormatData(_)
             | ClipboardMessage::SendInitiatePaste(_)
             | ClipboardMessage::SendFileContentsResponse(_)
@@ -6143,6 +6144,11 @@ fn process_clipboard_message(
         ClipboardMessage::SendInitiateFileCopy(files) => Some(
             cliprdr_client
                 .initiate_file_copy(files)
+                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
+        ),
+        ClipboardMessage::SendInitiateFileCopyWithFormats { files, formats } => Some(
+            cliprdr_client
+                .initiate_file_copy_with_formats(files, &formats)
                 .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
         ),
         ClipboardMessage::SendFormatData(response) => Some(

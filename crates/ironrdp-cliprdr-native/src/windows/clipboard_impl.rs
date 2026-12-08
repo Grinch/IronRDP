@@ -28,8 +28,8 @@ use windows::core::{HRESULT, Interface as _};
 use crate::windows::clipboard_data_ref::ClipboardDataRef;
 use crate::windows::data_object::{FileFormatIds, RemoteDataObject};
 use crate::windows::file_list::{
-    build_local_file_list, decode_file_group_descriptor, fits_without_huge_file_support, is_file_list_format,
-    is_portable_format, is_sendable_descriptor, omit_synthesized_dibv5,
+    build_local_file_list, decode_file_group_descriptor, fits_without_huge_file_support, image_formats_beside_files,
+    is_file_list_format, is_portable_format, is_sendable_descriptor, omit_synthesized_dibv5,
 };
 use crate::windows::local_files::{LocalFileSource, LocalFiles, VirtualFiles, hglobal_data};
 use crate::windows::os_clipboard::OwnedOsClipboard;
@@ -215,7 +215,15 @@ impl WinClipboardImpl {
             let descriptors = source.descriptors();
             debug!(file_count = descriptors.len(), "Offering local files to the remote");
             self.local_files.offer(Some(Rc::new(source)));
-            return Ok(Some(ClipboardMessage::SendInitiateFileCopy(descriptors)));
+            // An image saved to a file is on the clipboard as a picture too: offer both.
+            let image_formats = image_formats_beside_files(&formats);
+            if image_formats.is_empty() {
+                return Ok(Some(ClipboardMessage::SendInitiateFileCopy(descriptors)));
+            }
+            return Ok(Some(ClipboardMessage::SendInitiateFileCopyWithFormats {
+                files: descriptors,
+                formats: image_formats,
+            }));
         }
 
         self.local_files.offer(None);

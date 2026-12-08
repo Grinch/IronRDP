@@ -250,6 +250,9 @@ impl Loopback {
         let result = match message {
             ClipboardMessage::SendInitiateCopy(formats) => self.client.initiate_copy(&formats),
             ClipboardMessage::SendInitiateFileCopy(files) => self.client.initiate_file_copy(files),
+            ClipboardMessage::SendInitiateFileCopyWithFormats { files, formats } => {
+                self.client.initiate_file_copy_with_formats(files, &formats)
+            }
             ClipboardMessage::SendFormatData(response) => self.client.submit_format_data(response),
             ClipboardMessage::SendInitiatePaste(format) => self.client.initiate_paste(format),
             ClipboardMessage::SendFileContentsRequest(request) => self.client.request_file_contents(request),
