@@ -12,8 +12,9 @@ use ironrdp_cliprdr::{CliprdrClient, CliprdrState};
 use ironrdp_cliprdr_native::StubClipboard;
 use ironrdp_cliprdr_native::windows_file_list::{
     LocalFileEntry, MAX_FILE_CONTENTS_CHUNK, build_local_file_list, decode_file_group_descriptor,
-    encode_file_group_descriptor, fits_without_huge_file_support, is_directory, is_file_list_format,
-    is_portable_format, is_sendable_descriptor, omit_synthesized_dibv5, range_request_len, read_file_contents,
+    encode_file_group_descriptor, fits_without_huge_file_support, image_formats_beside_files, is_directory,
+    is_file_list_format, is_portable_format, is_sendable_descriptor, omit_synthesized_dibv5, range_request_len,
+    read_file_contents,
 };
 
 use super::TempDir;
@@ -396,4 +397,37 @@ fn file_group_descriptor_round_trips() {
 
     assert_eq!(decode_file_group_descriptor(&data).unwrap(), files);
     assert!(decode_file_group_descriptor(&data[..100]).is_none());
+}
+
+#[test]
+fn only_image_formats_are_offered_beside_files() {
+    let png = ClipboardFormat::new(ClipboardFormatId::new(0xC0A1)).with_name(ClipboardFormatName::new_static("PNG"));
+    let formats = vec![
+        ClipboardFormat::new(ClipboardFormatId::CF_HDROP),
+        ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+        ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
+        named("FileGroupDescriptorW"),
+        named("HTML Format"),
+        ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+        ClipboardFormat::new(ClipboardFormatId::CF_DIBV5),
+        png.clone(),
+    ];
+
+    // The DIBV5 follows the DIB, so Windows synthesized it and it is left out.
+    assert_eq!(
+        image_formats_beside_files(&formats),
+        [ClipboardFormat::new(ClipboardFormatId::CF_DIB), png.clone()]
+    );
+
+    // An application-supplied DIBV5 (first) is kept.
+    let dibv5_first = vec![
+        ClipboardFormat::new(ClipboardFormatId::CF_DIBV5),
+        ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+    ];
+    assert_eq!(image_formats_beside_files(&dibv5_first).len(), 2);
+
+    assert!(image_formats_beside_files(&[ClipboardFormat::new(ClipboardFormatId::CF_HDROP)]).is_empty());
+    // An unregistered id does not count as PNG, whatever its name says.
+    let odd = ClipboardFormat::new(ClipboardFormatId::new(0x0123)).with_name(ClipboardFormatName::new_static("PNG"));
+    assert!(image_formats_beside_files(&[odd]).is_empty());
 }

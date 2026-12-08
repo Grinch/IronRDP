@@ -285,6 +285,9 @@ pub mod ffi {
             let result = match &message.0 {
                 Message::SendInitiateCopy(formats) => clipboard.initiate_copy(formats)?,
                 Message::SendInitiateFileCopy(files) => clipboard.initiate_file_copy(files.clone())?,
+                Message::SendInitiateFileCopyWithFormats { files, formats } => {
+                    clipboard.initiate_file_copy_with_formats(files.clone(), formats)?
+                }
                 Message::SendFormatData(response) => clipboard.submit_format_data(response.clone())?,
                 Message::SendInitiatePaste(format) => crate::clipboard::callback::initiate_paste(clipboard, *format)?,
                 Message::SendFileContentsRequest(request) => clipboard.request_file_contents(request.clone())?,

@@ -787,6 +787,10 @@ impl iron_remote_desktop::Session for Session {
                                         cliprdr.initiate_file_copy(files)
                                             .context("cliprdr initiate file copy")?
                                     ),
+                                    ClipboardMessage::SendInitiateFileCopyWithFormats { files, formats } => Some(
+                                        cliprdr.initiate_file_copy_with_formats(files, &formats)
+                                            .context("cliprdr initiate file copy with formats")?
+                                    ),
                                     ClipboardMessage::SendFormatData(response) => Some(
                                         cliprdr.submit_format_data(response)
                                             .context("cliprdr submit format data")?

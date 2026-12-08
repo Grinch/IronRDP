@@ -50,6 +50,16 @@ pub enum ClipboardMessage {
     /// later `FileContentsRequest`s from the remote can be serviced.
     SendInitiateFileCopy(Vec<FileDescriptor>),
 
+    /// Like [`ClipboardMessage::SendInitiateFileCopy`], but also announces other formats that
+    /// are on the local clipboard next to the files (for example an image saved to a file).
+    ///
+    /// Implementation should call `Cliprdr::initiate_file_copy_with_formats`. Requests for
+    /// the extra formats reach the backend's `on_format_data_request`.
+    SendInitiateFileCopyWithFormats {
+        files: Vec<FileDescriptor>,
+        formats: Vec<ClipboardFormat>,
+    },
+
     /// Failure received from the OS clipboard event loop.
     ///
     /// Client implementation should log/display this error.

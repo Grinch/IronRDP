@@ -4459,6 +4459,9 @@ impl RdpServer {
                     let msgs = match c {
                         ClipboardMessage::SendInitiateCopy(formats) => cliprdr.initiate_copy(&formats),
                         ClipboardMessage::SendInitiateFileCopy(files) => cliprdr.initiate_file_copy(files),
+                        ClipboardMessage::SendInitiateFileCopyWithFormats { files, formats } => {
+                            cliprdr.initiate_file_copy_with_formats(files, &formats)
+                        }
                         ClipboardMessage::SendFormatData(data) => cliprdr.submit_format_data(data),
                         ClipboardMessage::SendInitiatePaste(format) => cliprdr.initiate_paste(format),
                         ClipboardMessage::SendFileContentsRequest(request) => cliprdr.request_file_contents(request),

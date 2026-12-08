@@ -1592,7 +1592,26 @@ impl<R: Role> Cliprdr<R> {
     ///
     /// [2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/9c01c966-e09b-438d-9391-ce31f3caddc3
     pub fn initiate_file_copy(&mut self, files: Vec<FileDescriptor>) -> PduResult<CliprdrSvcMessages<R>> {
-        self.require_ready("initiate_file_copy")?;
+        self.initiate_file_copy_with_formats(files, &[])
+    }
+
+    /// Same as [`Self::initiate_file_copy`], but also announces `extra_formats` after the file
+    /// list and the drop effect.
+    ///
+    /// This is for clipboards that hold files and other data at once, such as an image saved to
+    /// a file: the remote can then paste either. Requests for the extra formats are forwarded to
+    /// the backend's `on_format_data_request`, as for [`Self::initiate_copy`].
+    ///
+    /// Extras named `FileGroupDescriptorW`, `FileContents` or `Preferred DropEffect`
+    /// (case-insensitive) are dropped, as are repeated ids. The file list and drop effect ids
+    /// start at 0xC0FE and 0xC0FD and step down past any id an extra uses, so a local registered
+    /// id never collides with them.
+    pub fn initiate_file_copy_with_formats(
+        &mut self,
+        files: Vec<FileDescriptor>,
+        extra_formats: &[ClipboardFormat],
+    ) -> PduResult<CliprdrSvcMessages<R>> {
+        self.require_ready("initiate_file_copy_with_formats")?;
 
         if !self
             .capabilities
@@ -1686,23 +1705,50 @@ impl<R: Role> Cliprdr<R> {
         // on the format name "FileGroupDescriptorW". When the remote requests this format via
         // FormatDataRequest, they will use our ID (0xC0FE), which we use to recognize the request
         // in handle_format_data_request.
-        const FILE_LIST_FORMAT_ID: u32 = 0xC0FE;
-        // Distinct private-range ID for the companion "Preferred DropEffect"
-        // entry. The value doesn't matter on the wire (the remote keys off
-        // the format *name*); it just has to be locally unique so we can
-        // tell which FormatDataRequest is which.
-        const DROP_EFFECT_FORMAT_ID: u32 = 0xC0FD;
-        let format_id = ClipboardFormatId::new(FILE_LIST_FORMAT_ID);
-        let drop_effect_id = ClipboardFormatId::new(DROP_EFFECT_FORMAT_ID);
+        let mut extras: Vec<&ClipboardFormat> = Vec::new();
+        for extra in extra_formats {
+            let reserved_name = extra.name().is_some_and(|name| {
+                [
+                    ClipboardFormatName::FILE_LIST.value(),
+                    "FileContents",
+                    ClipboardFormatName::PREFERRED_DROP_EFFECT.value(),
+                ]
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(name.value()))
+            });
+            if reserved_name || extras.iter().any(|kept| kept.id() == extra.id()) {
+                debug!(id = extra.id().value(), name = ?extra.name(), "Dropping extra format");
+                continue;
+            }
+            extras.push(extra);
+        }
+
+        // Pick the file list and drop effect ids: start at the usual values and step down past
+        // any id an extra uses. The ids are only meaningful locally (the remote keys off the
+        // format names), but they must differ from every other id in the list.
+        let mut next_id = 0xC0FEu32;
+        let mut pick_id = |taken: &[ClipboardFormatId]| {
+            while extras.iter().any(|extra| extra.id().value() == next_id)
+                || taken.iter().any(|id| id.value() == next_id)
+            {
+                next_id = next_id.saturating_sub(1);
+            }
+            let id = ClipboardFormatId::new(next_id);
+            next_id = next_id.saturating_sub(1);
+            id
+        };
+        let format_id = pick_id(&[]);
+        let drop_effect_id = pick_id(&[format_id]);
         // Advertise both FileGroupDescriptorW AND Preferred DropEffect.
         // Windows Explorer pairs these locally and uses the latter to engage
         // its shell file-copy machinery (with the native progress dialog)
         // on paste — without it, Explorer falls back to a plain synchronous
         // IStream read with no progress UI.
-        let formats = vec![
+        let mut formats = vec![
             ClipboardFormat::new(format_id).with_name(ClipboardFormatName::FILE_LIST),
             ClipboardFormat::new(drop_effect_id).with_name(ClipboardFormatName::PREFERRED_DROP_EFFECT),
         ];
+        formats.extend(extras.into_iter().cloned());
 
         // Track the format IDs we're using for the file list and drop effect
         // so handle_format_data_request can recognize and answer them inline.
