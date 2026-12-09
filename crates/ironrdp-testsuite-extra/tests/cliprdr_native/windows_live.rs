@@ -1686,6 +1686,115 @@ fn remote_owned_data_is_never_announced_back() {
     harness.assert_no_errors();
 }
 
+/// The remote copies `text`, and an application reads it, which fetches the data: what a
+/// clipboard manager does the moment the clipboard changes. The caller goes on straight away, so
+/// that what it does next comes right after the data arrived.
+fn remote_text_read_locally(harness: &Harness, text: &str) {
+    harness.command(LoopbackCommand::CopyFormats(
+        vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
+        text.to_owned(),
+    ));
+    wait_until("remote text is on the clipboard", || {
+        harness.owns_clipboard() && clipboard_has(ClipboardFormatId::CF_UNICODETEXT.value())
+    });
+    harness.synchronize();
+    assert_eq!(read_clipboard_text().as_deref(), Some(text));
+}
+
+// oracle: reference clipboard managers (Ditto, ClipboardFusion) put back what they read, as their
+// own, right after it changed; announcing that to the remote would let two of them ping-pong forever.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn remote_text_rewritten_identically_at_once_is_not_announced_back() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[]);
+    let harness = Harness::start();
+    harness.synchronize();
+
+    remote_text_read_locally(&harness, "remote text");
+    thread::sleep(Duration::from_millis(100));
+    writer.write(true, &[Item::Text("remote text")]);
+
+    assert!(
+        harness.announcements(QUIET * 2).is_empty(),
+        "the remote's own text was announced back"
+    );
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn other_text_written_at_once_over_remote_text_is_announced() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[]);
+    let harness = Harness::start();
+    harness.synchronize();
+
+    remote_text_read_locally(&harness, "remote text");
+    thread::sleep(Duration::from_millis(100));
+    writer.write(true, &[Item::Text("something else")]);
+
+    assert!(
+        harness.text_copy_reported(TIMEOUT),
+        "a different local copy was dropped as a rewrite of the remote's"
+    );
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn the_remote_text_copied_again_a_while_later_is_announced() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[]);
+    let harness = Harness::start();
+    harness.synchronize();
+
+    remote_text_read_locally(&harness, "remote text");
+    thread::sleep(Duration::from_secs(2));
+    writer.write(true, &[Item::Text("remote text")]);
+
+    assert!(
+        harness.text_copy_reported(TIMEOUT),
+        "a copy made long after the remote's was taken for its echo"
+    );
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn remote_text_rewritten_with_other_formats_at_once_is_announced() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[]);
+    let harness = Harness::start();
+    harness.synchronize();
+
+    remote_text_read_locally(&harness, "remote text");
+    thread::sleep(Duration::from_millis(100));
+    writer.write(true, &[Item::Text("remote text"), Item::Dib]);
+
+    assert!(
+        harness.text_copy_reported(TIMEOUT),
+        "a copy with more than the remote's formats was dropped as its echo"
+    );
+    harness.assert_no_errors();
+}
+
 #[test]
 #[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
 fn files_alone_are_announced_as_files_only() {
