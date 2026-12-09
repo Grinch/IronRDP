@@ -50,6 +50,8 @@ const WM_CLIPRDR_BACKEND_EVENT: u32 = WM_USER;
 /// Posted by a [`WinClipboard`] dropped on another thread than its own, with its reference to the
 /// window state as `lparam`.
 const WM_CLIPRDR_RELEASE: u32 = WM_USER + 1;
+/// Posted by [`WinClipboard::announce_local_change`]: the embedder wrote the clipboard itself.
+const WM_CLIPRDR_ANNOUNCE: u32 = WM_USER + 2;
 
 pub type WinCliprdrResult<T> = Result<T, WinCliprdrError>;
 
@@ -337,6 +339,27 @@ impl WinClipboard {
             thread_id: unsafe { GetCurrentThreadId() },
             _thread_marker: Default::default(),
         })
+    }
+
+    /// Announces the local clipboard to the remote, as if it had changed while another application was in front.
+    ///
+    /// A change of the clipboard while the application's window is active is taken for a copy
+    /// made on the remote and not announced, which is right for what the remote itself put there
+    /// but misses what the embedder copies on its own, such as a "Copy" button's text. After
+    /// writing the clipboard, the embedder calls this.
+    ///
+    /// Nothing is sent if the clipboard holds what the remote copied, or was already announced.
+    /// The announcement runs on the thread of the clipboard window, once its message loop gets to
+    /// it: this only posts a message, so it can be called from any thread.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the clipboard window is gone.
+    pub fn announce_local_change(&self) -> WinCliprdrResult<()> {
+        // SAFETY: Posting is safe from any thread; the window's thread handles the message.
+        unsafe { PostMessageW(Some(self.window), WM_CLIPRDR_ANNOUNCE, WPARAM(0), LPARAM(0))? };
+
+        Ok(())
     }
 
     /// Returns clipboard backend factory suitable for making backend instances for `CLIPRDR` SVC.

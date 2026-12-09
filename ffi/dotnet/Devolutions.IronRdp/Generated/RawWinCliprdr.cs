@@ -27,6 +27,9 @@ internal partial struct WinCliprdr
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "WinCliprdr_backend_factory", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultCliprdrBackendFactoryIronRdpError BackendFactory(WinCliprdr* handle);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "WinCliprdr_announce_local_change", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError AnnounceLocalChange(WinCliprdr* handle);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "WinCliprdr_destroy", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern void Destroy(WinCliprdr* handle);
 }
