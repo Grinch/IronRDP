@@ -774,6 +774,15 @@ internal static class SmokeTests
                 True(clipboard.BackendFactory() != null, "backend factory");
                 True(clipboard.NextClipboardMessageTimeout(10) == null, "no message before a session");
             });
+
+            // oracle: property (a post to the clipboard window is thread safe, and says nothing until the window's thread pumps messages)
+            yield return ("windows clipboard takes an announcement of a local change from any thread", () =>
+            {
+                var clipboard = WinCliprdr.NewWithFileTransfer(true);
+                clipboard.AnnounceLocalChange();
+                System.Threading.Tasks.Task.Run(() => clipboard.AnnounceLocalChange()).GetAwaiter().GetResult();
+                True(clipboard.NextClipboardMessageTimeout(10) == null, "no message without a session");
+            });
         }
 
         // oracle: property round-trip (each value the test builds reads back as given)

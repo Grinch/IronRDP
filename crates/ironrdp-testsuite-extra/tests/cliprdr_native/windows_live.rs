@@ -53,6 +53,12 @@ use super::TempDir;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long to wait for something that must not happen.
+const QUIET: Duration = Duration::from_millis(500);
+
+/// Posted to the GUI thread by [`Harness::announce_local_change`], which owns the clipboard there.
+const WM_ANNOUNCE: u32 = WM_APP + 1;
+
 fn enabled() -> bool {
     std::env::var("IRONRDP_WIN_CLIPBOARD_LIVE").as_deref() == Ok("1")
 }
@@ -371,6 +377,10 @@ impl Harness {
                     synchronized_tx.send(()).unwrap();
                     continue;
                 }
+                if message.hwnd.0.is_null() && message.message == WM_ANNOUNCE {
+                    clipboard.announce_local_change().unwrap();
+                    continue;
+                }
                 // SAFETY: `message` came from `GetMessageW`.
                 let _ = unsafe { TranslateMessage(&message) };
                 if let Some(last_error) = last_error {
@@ -464,6 +474,42 @@ impl Harness {
     /// Makes the clipboard window believe the application lost focus, as when the user switches
     /// to another application to copy something there.
     fn deactivate(&self) {
+        self.set_active(false);
+    }
+
+    /// Makes the clipboard window believe the application is in front, as when the user copies
+    /// with one of its own buttons.
+    fn activate(&self) {
+        self.set_active(true);
+    }
+
+    /// What an embedder does after writing the clipboard itself, from the GUI thread.
+    fn announce_local_change(&self) {
+        // SAFETY: Plain message post to the harness's own GUI thread.
+        unsafe { PostThreadMessageW(self.gui_thread_id, WM_ANNOUNCE, WPARAM(0), LPARAM(0)) }.unwrap();
+    }
+
+    /// Whether the server was told of a local copy of text within `wait`.
+    fn text_copy_reported(&self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            self.assert_no_errors();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(remaining) {
+                Ok(ServerEvent::RemoteCopy(formats))
+                    if formats
+                        .iter()
+                        .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT) =>
+                {
+                    return true;
+                }
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn set_active(&self, active: bool) {
         extern "system" fn find(window: HWND, found: LPARAM) -> BOOL {
             let mut class = [0u8; 64];
             // SAFETY: `class` is valid for writes.
@@ -483,7 +529,7 @@ impl Harness {
         let window = window.expect("clipboard window");
 
         // SAFETY: Plain message post.
-        unsafe { PostMessageW(Some(window), WM_ACTIVATEAPP, WPARAM(0), LPARAM(0)) }.unwrap();
+        unsafe { PostMessageW(Some(window), WM_ACTIVATEAPP, WPARAM(usize::from(active)), LPARAM(0)) }.unwrap();
     }
 }
 
@@ -1166,6 +1212,90 @@ fn background_clipboard_reports_changes_without_activation() {
     harness.command(LoopbackCommand::Paste(ClipboardFormatId::CF_UNICODETEXT));
     let response = harness.expect_format_data_response();
     assert_eq!(response.to_unicode_string().unwrap(), "ironrdp-background-copy");
+    harness.assert_no_errors();
+}
+
+const SET_LOCAL_TEXT: &str = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::SetText('ironrdp-announced-copy')";
+
+// oracle: reference a change made while the window is active is taken for one the remote made, unless the
+// embedder says it wrote it itself, as when a button of the application copies text.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn announced_local_copy_reaches_the_remote_while_active() {
+    if !enabled() {
+        return;
+    }
+
+    powershell("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear()");
+    let harness = Harness::start();
+    harness.activate();
+    harness.synchronize();
+
+    powershell(SET_LOCAL_TEXT);
+    harness.synchronize();
+    assert!(
+        !harness.text_copy_reported(QUIET),
+        "a change made while the window is active is not reported on its own"
+    );
+
+    harness.announce_local_change();
+    assert!(
+        harness.text_copy_reported(TIMEOUT),
+        "the announced copy was not reported"
+    );
+
+    harness.command(LoopbackCommand::Paste(ClipboardFormatId::CF_UNICODETEXT));
+    let response = harness.expect_format_data_response();
+    assert_eq!(response.to_unicode_string().unwrap(), "ironrdp-announced-copy");
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn announcing_a_copy_already_reported_in_the_background_sends_nothing_more() {
+    if !enabled() {
+        return;
+    }
+
+    powershell("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear()");
+    let harness = Harness::start();
+    harness.deactivate();
+    harness.synchronize();
+
+    powershell(SET_LOCAL_TEXT);
+    assert!(
+        harness.text_copy_reported(TIMEOUT),
+        "the background copy was not reported"
+    );
+    // Writing the text can raise the update more than once.
+    while harness.text_copy_reported(QUIET) {}
+
+    harness.announce_local_change();
+    harness.synchronize();
+    assert!(!harness.text_copy_reported(QUIET), "the same copy was reported twice");
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn announcing_does_not_echo_remote_data_back() {
+    if !enabled() {
+        return;
+    }
+
+    let harness = Harness::start();
+    harness.activate();
+    harness.command(LoopbackCommand::CopyFormats(
+        vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
+        "remote text".to_owned(),
+    ));
+    wait_until("remote text is on the clipboard", || {
+        harness.owns_clipboard() && clipboard_has(ClipboardFormatId::CF_UNICODETEXT.value())
+    });
+
+    harness.announce_local_change();
+    harness.synchronize();
+    assert!(!harness.text_copy_reported(QUIET), "remote data was announced back");
     harness.assert_no_errors();
 }
 

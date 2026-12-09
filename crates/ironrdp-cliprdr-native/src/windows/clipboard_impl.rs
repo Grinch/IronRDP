@@ -15,7 +15,7 @@ use tracing::{debug, error, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, S_OK, WPARAM};
 use windows::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoDecrementMTAUsage, CoIncrementMTAUsage, IDataObject};
 use windows::Win32::System::DataExchange::{
-    GetClipboardOwner, IsClipboardFormatAvailable, RemoveClipboardFormatListener,
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::Ole::{OleGetClipboard, OleSetClipboard, OleUninitialize};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
@@ -38,7 +38,9 @@ use crate::windows::shared::ClipboardShared;
 use crate::windows::transport::RemoteTransport;
 use crate::windows::upload_watch::UploadWatch;
 use crate::windows::utils::render_format;
-use crate::windows::{BackendEvent, WM_CLIPRDR_BACKEND_EVENT, WM_CLIPRDR_RELEASE, WinCliprdrError, WinCliprdrResult};
+use crate::windows::{
+    BackendEvent, WM_CLIPRDR_ANNOUNCE, WM_CLIPRDR_BACKEND_EVENT, WM_CLIPRDR_RELEASE, WinCliprdrError, WinCliprdrResult,
+};
 
 const IDT_CLIPBOARD_RETRY: usize = 1;
 /// Checks whether a local clipboard change held back for a download can go out yet.
@@ -821,8 +823,11 @@ pub(crate) struct ClipboardWindowState {
     inner: UnsafeCell<WinClipboardImpl>,
     busy: Cell<bool>,
     window_is_active: Cell<bool>,
+    /// The clipboard's sequence number when a change was last sent to the remote; zero before any.
+    announced_sequence: Cell<u32>,
     missed_backend_events: Cell<u32>,
     missed_clipboard_update: Cell<bool>,
+    missed_announce: Cell<bool>,
     missed_retry_timer: Cell<bool>,
     missed_render_formats: RefCell<Vec<ClipboardFormatId>>,
     /// The clipboard was dropped while a handler was busy: the outermost one tears it down.
@@ -844,8 +849,10 @@ impl ClipboardWindowState {
             inner: UnsafeCell::new(inner),
             busy: Cell::new(false),
             window_is_active: Cell::new(window_is_active),
+            announced_sequence: Cell::new(0),
             missed_backend_events: Cell::new(0),
             missed_clipboard_update: Cell::new(false),
+            missed_announce: Cell::new(false),
             missed_retry_timer: Cell::new(false),
             missed_render_formats: RefCell::new(Vec::new()),
             teardown_requested: Cell::new(false),
@@ -873,6 +880,8 @@ impl ClipboardWindowState {
                 ctx.handle_backend_event();
             } else if self.missed_clipboard_update.replace(false) {
                 self.on_clipboard_update(ctx);
+            } else if self.missed_announce.replace(false) {
+                self.on_announce(ctx);
             } else if self.missed_retry_timer.replace(false) {
                 ctx.handle_retry_timer();
             } else {
@@ -895,8 +904,31 @@ impl ClipboardWindowState {
         // check that we are not the source of the clipboard change, because if we are,
         // then we don't need to send copy message to remote.
         if !(self.window_is_active.get() || ctx.owns_clipboard()) {
-            ctx.handle_event(BackendEvent::ClipboardUpdated);
+            self.send_clipboard_update(ctx);
         }
+    }
+
+    /// The embedder wrote the clipboard itself, which the activity rule can't tell from a change
+    /// the remote made: it is announced regardless of it.
+    fn on_announce(&self, ctx: &mut WinClipboardImpl) {
+        if ctx.owns_clipboard() {
+            return;
+        }
+
+        // Already sent for this very change: the application was not in front after all.
+        // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if sequence != 0 && sequence == self.announced_sequence.get() {
+            return;
+        }
+
+        self.send_clipboard_update(ctx);
+    }
+
+    fn send_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
+        // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
+        self.announced_sequence.set(unsafe { GetClipboardSequenceNumber() });
+        ctx.handle_event(BackendEvent::ClipboardUpdated);
     }
 }
 
@@ -1000,6 +1032,13 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
         WM_CLIPBOARDUPDATE => {
             if state.with_impl(|ctx, state| state.on_clipboard_update(ctx)).is_none() {
                 state.missed_clipboard_update.set(true);
+            }
+            LRESULT(0)
+        }
+        // Posted by `WinClipboard::announce_local_change`: the embedder wrote the clipboard itself.
+        WM_CLIPRDR_ANNOUNCE => {
+            if state.with_impl(|ctx, state| state.on_announce(ctx)).is_none() {
+                state.missed_announce.set(true);
             }
             LRESULT(0)
         }

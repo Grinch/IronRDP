@@ -73,6 +73,19 @@ pub mod ffi {
         pub fn backend_factory(&self) -> Result<Box<CliprdrBackendFactory>, Box<IronRdpError>> {
             self.0.backend_factory().map(Box::new)
         }
+
+        /// Tells the remote that the local clipboard changed, after the application wrote it itself.
+        ///
+        /// A change made while the application's window is active is taken for one the remote made
+        /// and not sent, so text the application copies on its own (a "Copy" button) reaches the
+        /// remote only through this. Nothing is sent if the clipboard holds what the remote copied,
+        /// or the change was already sent.
+        ///
+        /// It posts a message to the clipboard window, which handles it on the thread that created
+        /// `WinCliprdr`, so it can be called from any thread, and does not wait.
+        pub fn announce_local_change(&self) -> Result<(), Box<IronRdpError>> {
+            self.0.announce_local_change()
+        }
     }
 }
 
@@ -103,6 +116,12 @@ impl WinCliprdrInner {
     }
 
     fn backend_factory(&self) -> Result<CliprdrBackendFactory, Box<IronRdpError>> {
+        Err(WrongOSError::expected_platform("windows")
+            .with_custom_message("WinCliprdr only support windows")
+            .into())
+    }
+
+    fn announce_local_change(&self) -> Result<(), Box<IronRdpError>> {
         Err(WrongOSError::expected_platform("windows")
             .with_custom_message("WinCliprdr only support windows")
             .into())
@@ -161,6 +180,10 @@ impl WinCliprdrInner {
 
     fn backend_factory(&self) -> Result<CliprdrBackendFactory, Box<IronRdpError>> {
         Ok(CliprdrBackendFactory(self.clipboard.backend_factory()))
+    }
+
+    fn announce_local_change(&self) -> Result<(), Box<IronRdpError>> {
+        Ok(self.clipboard.announce_local_change()?)
     }
 
     fn next_clipboard_message_blocking(
