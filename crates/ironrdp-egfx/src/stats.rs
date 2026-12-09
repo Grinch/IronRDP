@@ -8,6 +8,8 @@
 //! The counters are plain integers owned by the client, which processes one message at a time,
 //! so counting costs an addition per picture and needs no lock.
 
+use core::time::Duration;
+
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 use crate::pdu::Codec1Type;
@@ -26,9 +28,19 @@ pub struct CodecCount {
     /// `CacheToSurface`, the area copied to every destination point. All of these are as the
     /// server asked, before clipping to the surface.
     pub pixels: u64,
+    /// Nanoseconds spent handling the commands: decoding and compositing into the surface, as
+    /// timed around the client's own work. For H.264 this includes the decoder, the YUV-to-RGB
+    /// conversion and the composite. Time the handler spends in its callbacks is included too.
+    pub nanos: u64,
 }
 
 impl CodecCount {
+    pub(crate) fn add_nanos(&mut self, elapsed: Duration) {
+        self.nanos = self
+            .nanos
+            .saturating_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+    }
+
     fn add(&mut self, pixels: u64) {
         self.pictures = self.pictures.saturating_add(1);
         self.pixels = self.pixels.saturating_add(pixels);
@@ -73,6 +85,9 @@ pub struct CodecStats {
     /// False before the channel opens, and when the platform has no H.264 decoder or the client
     /// was configured without one. The server still has to pick an AVC set from those offered.
     pub h264_offered: bool,
+    /// Nanoseconds of the AVC420 and AVC444 `nanos` spent converting decoded YUV to RGBA, a part
+    /// of those figures rather than an addition to them.
+    pub h264_convert_nanos: u64,
 }
 
 impl CodecStats {
@@ -88,6 +103,25 @@ impl CodecStats {
             Codec1Type::Avc444 => self.avc444.add(pixels),
             Codec1Type::Avc444v2 => self.avc444v2.add(pixels),
         }
+    }
+
+    pub(crate) fn add_nanos(&mut self, codec: Codec1Type, elapsed: Duration) {
+        match codec {
+            Codec1Type::Uncompressed => self.uncompressed.add_nanos(elapsed),
+            Codec1Type::RemoteFx => self.remote_fx.add_nanos(elapsed),
+            Codec1Type::ClearCodec => self.clear_codec.add_nanos(elapsed),
+            Codec1Type::Planar => self.planar.add_nanos(elapsed),
+            Codec1Type::Avc420 => self.avc420.add_nanos(elapsed),
+            Codec1Type::Alpha => self.alpha.add_nanos(elapsed),
+            Codec1Type::Avc444 => self.avc444.add_nanos(elapsed),
+            Codec1Type::Avc444v2 => self.avc444v2.add_nanos(elapsed),
+        }
+    }
+
+    pub(crate) fn add_h264_convert(&mut self, elapsed: Duration) {
+        self.h264_convert_nanos = self
+            .h264_convert_nanos
+            .saturating_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
     }
 
     pub(crate) fn count_progressive_picture(&mut self) {

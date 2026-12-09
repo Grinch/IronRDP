@@ -13,28 +13,41 @@ public partial struct GraphicsCodecStats
     public bool H264Offered;
     public ulong UncompressedPictures;
     public ulong UncompressedPixels;
+    public ulong UncompressedNanos;
     public ulong RemoteFxPictures;
     public ulong RemoteFxPixels;
+    public ulong RemoteFxNanos;
     public ulong ClearCodecPictures;
     public ulong ClearCodecPixels;
+    public ulong ClearCodecNanos;
     public ulong PlanarPictures;
     public ulong PlanarPixels;
+    public ulong PlanarNanos;
     public ulong Avc420Pictures;
     public ulong Avc420Pixels;
+    public ulong Avc420Nanos;
     public ulong AlphaPictures;
     public ulong AlphaPixels;
+    public ulong AlphaNanos;
     public ulong Avc444Pictures;
     public ulong Avc444Pixels;
+    public ulong Avc444Nanos;
     public ulong Avc444v2Pictures;
     public ulong Avc444v2Pixels;
+    public ulong Avc444v2Nanos;
     public ulong ProgressivePictures;
     public ulong ProgressivePixels;
+    public ulong ProgressiveNanos;
     public ulong SolidFillCommands;
     public ulong SolidFillPixels;
+    public ulong SolidFillNanos;
     public ulong SurfaceToSurfaceCommands;
     public ulong SurfaceToSurfacePixels;
+    public ulong SurfaceToSurfaceNanos;
     public ulong CacheToSurfaceCommands;
     public ulong CacheToSurfacePixels;
+    public ulong CacheToSurfaceNanos;
+    public ulong H264ConvertNanos;
 
     internal Raw.GraphicsCodecStats AsFFI() => new Raw.GraphicsCodecStats
     {
@@ -42,28 +55,41 @@ public partial struct GraphicsCodecStats
         H264Offered = this.H264Offered,
         UncompressedPictures = this.UncompressedPictures,
         UncompressedPixels = this.UncompressedPixels,
+        UncompressedNanos = this.UncompressedNanos,
         RemoteFxPictures = this.RemoteFxPictures,
         RemoteFxPixels = this.RemoteFxPixels,
+        RemoteFxNanos = this.RemoteFxNanos,
         ClearCodecPictures = this.ClearCodecPictures,
         ClearCodecPixels = this.ClearCodecPixels,
+        ClearCodecNanos = this.ClearCodecNanos,
         PlanarPictures = this.PlanarPictures,
         PlanarPixels = this.PlanarPixels,
+        PlanarNanos = this.PlanarNanos,
         Avc420Pictures = this.Avc420Pictures,
         Avc420Pixels = this.Avc420Pixels,
+        Avc420Nanos = this.Avc420Nanos,
         AlphaPictures = this.AlphaPictures,
         AlphaPixels = this.AlphaPixels,
+        AlphaNanos = this.AlphaNanos,
         Avc444Pictures = this.Avc444Pictures,
         Avc444Pixels = this.Avc444Pixels,
+        Avc444Nanos = this.Avc444Nanos,
         Avc444v2Pictures = this.Avc444v2Pictures,
         Avc444v2Pixels = this.Avc444v2Pixels,
+        Avc444v2Nanos = this.Avc444v2Nanos,
         ProgressivePictures = this.ProgressivePictures,
         ProgressivePixels = this.ProgressivePixels,
+        ProgressiveNanos = this.ProgressiveNanos,
         SolidFillCommands = this.SolidFillCommands,
         SolidFillPixels = this.SolidFillPixels,
+        SolidFillNanos = this.SolidFillNanos,
         SurfaceToSurfaceCommands = this.SurfaceToSurfaceCommands,
         SurfaceToSurfacePixels = this.SurfaceToSurfacePixels,
+        SurfaceToSurfaceNanos = this.SurfaceToSurfaceNanos,
         CacheToSurfaceCommands = this.CacheToSurfaceCommands,
         CacheToSurfacePixels = this.CacheToSurfacePixels,
+        CacheToSurfaceNanos = this.CacheToSurfaceNanos,
+        H264ConvertNanos = this.H264ConvertNanos,
     };
 
     internal static GraphicsCodecStats FromFFI(Raw.GraphicsCodecStats raw) => new GraphicsCodecStats
@@ -72,27 +98,40 @@ public partial struct GraphicsCodecStats
         H264Offered = raw.H264Offered,
         UncompressedPictures = raw.UncompressedPictures,
         UncompressedPixels = raw.UncompressedPixels,
+        UncompressedNanos = raw.UncompressedNanos,
         RemoteFxPictures = raw.RemoteFxPictures,
         RemoteFxPixels = raw.RemoteFxPixels,
+        RemoteFxNanos = raw.RemoteFxNanos,
         ClearCodecPictures = raw.ClearCodecPictures,
         ClearCodecPixels = raw.ClearCodecPixels,
+        ClearCodecNanos = raw.ClearCodecNanos,
         PlanarPictures = raw.PlanarPictures,
         PlanarPixels = raw.PlanarPixels,
+        PlanarNanos = raw.PlanarNanos,
         Avc420Pictures = raw.Avc420Pictures,
         Avc420Pixels = raw.Avc420Pixels,
+        Avc420Nanos = raw.Avc420Nanos,
         AlphaPictures = raw.AlphaPictures,
         AlphaPixels = raw.AlphaPixels,
+        AlphaNanos = raw.AlphaNanos,
         Avc444Pictures = raw.Avc444Pictures,
         Avc444Pixels = raw.Avc444Pixels,
+        Avc444Nanos = raw.Avc444Nanos,
         Avc444v2Pictures = raw.Avc444v2Pictures,
         Avc444v2Pixels = raw.Avc444v2Pixels,
+        Avc444v2Nanos = raw.Avc444v2Nanos,
         ProgressivePictures = raw.ProgressivePictures,
         ProgressivePixels = raw.ProgressivePixels,
+        ProgressiveNanos = raw.ProgressiveNanos,
         SolidFillCommands = raw.SolidFillCommands,
         SolidFillPixels = raw.SolidFillPixels,
+        SolidFillNanos = raw.SolidFillNanos,
         SurfaceToSurfaceCommands = raw.SurfaceToSurfaceCommands,
         SurfaceToSurfacePixels = raw.SurfaceToSurfacePixels,
+        SurfaceToSurfaceNanos = raw.SurfaceToSurfaceNanos,
         CacheToSurfaceCommands = raw.CacheToSurfaceCommands,
         CacheToSurfacePixels = raw.CacheToSurfacePixels,
+        CacheToSurfaceNanos = raw.CacheToSurfaceNanos,
+        H264ConvertNanos = raw.H264ConvertNanos,
     };
 }

@@ -760,6 +760,10 @@ internal static class SmokeTests
             Equal(0UL, stats.Avc420Pictures + stats.Avc444Pictures + stats.Avc444v2Pictures + stats.ProgressivePictures
                 + stats.RemoteFxPictures + stats.ClearCodecPictures + stats.PlanarPictures + stats.AlphaPictures, "other codecs");
             Equal(0UL, stats.SurfaceToSurfaceCommands + stats.CacheToSurfaceCommands, "copies");
+            // oracle: the time is measured, so only its bounds are known: the two commands took some time, well under a minute
+            True(stats.UncompressedNanos + stats.SolidFillNanos > 0, "handling the commands takes time");
+            True(stats.UncompressedNanos < 60_000_000_000UL && stats.SolidFillNanos < 60_000_000_000UL, "and not a minute");
+            Equal(0UL, stats.Avc420Nanos + stats.Avc444Nanos + stats.Avc444v2Nanos + stats.ProgressiveNanos + stats.H264ConvertNanos, "codecs that were not used take no time");
         });
 
         if (OperatingSystem.IsWindows())

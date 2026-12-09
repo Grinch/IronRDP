@@ -60,6 +60,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use ironrdp_core::{Decode as _, ReadCursor, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
@@ -757,7 +758,10 @@ impl GraphicsPipelineClient {
             GfxPdu::WireToSurface2(pdu) => {
                 trace!("WireToSurface2 (progressive codec)");
                 self.handler.on_wire_to_surface2(&pdu);
-                self.handle_wire_to_surface2(pdu)?;
+                let started = Instant::now();
+                let result = self.handle_wire_to_surface2(pdu);
+                self.codec_stats.progressive.add_nanos(started.elapsed());
+                result?;
                 Ok(vec![])
             }
             GfxPdu::EndFrame(end) => self.handle_end_frame(end.frame_id),
@@ -766,8 +770,10 @@ impl GraphicsPipelineClient {
             GfxPdu::SolidFill(pdu) => {
                 trace!(surface_id = pdu.surface_id, "SolidFill");
                 self.codec_stats.count_solid_fill(&pdu.rectangles);
+                let started = Instant::now();
                 self.compositor
                     .solid_fill(pdu.surface_id, &pdu.fill_pixel, &pdu.rectangles);
+                self.codec_stats.solid_fill.add_nanos(started.elapsed());
                 self.handler.on_solid_fill(&pdu);
                 Ok(vec![])
             }
@@ -779,12 +785,14 @@ impl GraphicsPipelineClient {
                 );
                 self.codec_stats
                     .count_surface_to_surface(&pdu.source_rectangle, pdu.destination_points.len());
+                let started = Instant::now();
                 self.compositor.surface_to_surface(
                     pdu.source_surface_id,
                     pdu.destination_surface_id,
                     &pdu.source_rectangle,
                     &pdu.destination_points,
                 );
+                self.codec_stats.surface_to_surface.add_nanos(started.elapsed());
                 self.handler.on_surface_to_surface(&pdu);
                 Ok(vec![])
             }
@@ -811,8 +819,10 @@ impl GraphicsPipelineClient {
                 let tile_pixels = self.compositor.cache_tile_pixels(pdu.cache_slot).unwrap_or_default();
                 self.codec_stats
                     .count_cache_to_surface(tile_pixels, pdu.destination_points.len());
+                let started = Instant::now();
                 self.compositor
                     .cache_to_surface(pdu.cache_slot, pdu.surface_id, &pdu.destination_points);
+                self.codec_stats.cache_to_surface.add_nanos(started.elapsed());
                 self.handler.on_cache_to_surface(&pdu);
                 Ok(vec![])
             }
@@ -1119,6 +1129,7 @@ impl GraphicsPipelineClient {
 
         self.codec_stats.count_picture(pdu.codec_id, &pdu.destination_rectangle);
 
+        let started = Instant::now();
         let result = match pdu.codec_id {
             Codec1Type::Avc420 => self.decode_avc420(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::ClearCodec => {
@@ -1141,9 +1152,11 @@ impl GraphicsPipelineClient {
             }
             Codec1Type::Uncompressed => {
                 self.handle_uncompressed(pdu);
+                self.codec_stats.add_nanos(Codec1Type::Uncompressed, started.elapsed());
                 return Ok(());
             }
         };
+        self.codec_stats.add_nanos(pdu.codec_id, started.elapsed());
         if let Err(error) = result {
             self.drop_update(pdu.codec_id, pdu.surface_id, pdu.bitmap_data.len(), &error);
         }
@@ -1325,6 +1338,7 @@ impl GraphicsPipelineClient {
         // the `emit_update` closure on the uncompressed path).
         let compositor = &mut self.compositor;
         let handler = &mut self.handler;
+        let stats = &mut self.codec_stats;
         let mut emit_avc420 = |destination_rectangle: ExclusiveRectangle, data: Vec<u8>| {
             let width = destination_rectangle.right - destination_rectangle.left;
             let height = destination_rectangle.bottom - destination_rectangle.top;
@@ -1344,7 +1358,10 @@ impl GraphicsPipelineClient {
             // No region metadata: fall back to the single bounding-box update,
             // copying from the frame origin. This matches the pre-#2042 behavior
             // for streams that legitimately omit regionRects.
-            emit_avc420(dest_rect.clone(), frame.crop(dest_width, dest_height));
+            let started = Instant::now();
+            let data = frame.crop(dest_width, dest_height);
+            stats.add_h264_convert(started.elapsed());
+            emit_avc420(dest_rect.clone(), data);
             return Ok(());
         }
 
@@ -1387,7 +1404,9 @@ impl GraphicsPipelineClient {
 
             // Copy pixels (x, y) -> (x, y): the source in the decoded frame is the
             // region's own top-left, not the frame origin.
+            let started = Instant::now();
             let data = frame.region(&clipped);
+            stats.add_h264_convert(started.elapsed());
             emit_avc420(clipped, data);
         }
         Ok(())
@@ -1494,7 +1513,12 @@ impl GraphicsPipelineClient {
             }
             let update = BitmapUpdate {
                 surface_id,
-                data: frame.to_rgba(&clipped),
+                data: {
+                    let started = Instant::now();
+                    let data = frame.to_rgba(&clipped);
+                    self.codec_stats.add_h264_convert(started.elapsed());
+                    data
+                },
                 codec_id,
                 width: clipped.right - clipped.left,
                 height: clipped.bottom - clipped.top,
@@ -3902,8 +3926,9 @@ mod tests {
 
     use crate::stats::CodecCount;
 
-    fn count(pictures: u64, pixels: u64) -> CodecCount {
-        CodecCount { pictures, pixels }
+    /// The pictures and pixels of a count; time varies from run to run.
+    fn counted(count: CodecCount) -> (u64, u64) {
+        (count.pictures, count.pixels)
     }
 
     fn surface_client(width: u16, height: u16) -> GraphicsPipelineClient {
@@ -3963,14 +3988,14 @@ mod tests {
         wire1(&mut client, Codec1Type::Avc444v2, (30, 10), vec![0xFF]);
 
         let stats = client.codec_stats();
-        assert_eq!(stats.uncompressed, count(2, 9));
-        assert_eq!(stats.remote_fx, count(1, 256));
-        assert_eq!(stats.clear_codec, count(1, 24));
-        assert_eq!(stats.planar, count(1, 25));
-        assert_eq!(stats.avc420, count(1, 2048));
-        assert_eq!(stats.alpha, count(1, 4));
-        assert_eq!(stats.avc444, count(1, 5000));
-        assert_eq!(stats.avc444v2, count(2, 600));
+        assert_eq!(counted(stats.uncompressed), (2, 9));
+        assert_eq!(counted(stats.remote_fx), (1, 256));
+        assert_eq!(counted(stats.clear_codec), (1, 24));
+        assert_eq!(counted(stats.planar), (1, 25));
+        assert_eq!(counted(stats.avc420), (1, 2048));
+        assert_eq!(counted(stats.alpha), (1, 4));
+        assert_eq!(counted(stats.avc444), (1, 5000));
+        assert_eq!(counted(stats.avc444v2), (2, 600));
         assert_eq!(stats.progressive, CodecCount::default());
         assert_eq!(stats.solid_fill, CodecCount::default());
         assert_eq!(stats.surface_to_surface, CodecCount::default());
@@ -4053,7 +4078,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(client.dropped_updates, 0);
-        assert_eq!(client.codec_stats().avc420, count(1, 256));
+        assert_eq!(counted(client.codec_stats().avc420), (1, 256));
+        let stats = client.codec_stats();
+        assert!(stats.avc420.nanos > 0, "decoding takes time");
+        assert!(stats.h264_convert_nanos > 0, "so does converting the picture");
+        assert!(
+            stats.h264_convert_nanos <= stats.avc420.nanos,
+            "conversion is part of the decode time"
+        );
+        assert_eq!(stats.avc444.nanos, 0);
         assert_eq!(client.codec_stats().avc444, CodecCount::default());
     }
 
@@ -4064,11 +4097,11 @@ mod tests {
 
         wire_progressive(&mut client, progressive_tile_stream(0, 0, rect(8, 12, 16, 20), 0)).unwrap();
         assert_eq!(client.dropped_updates, 0);
-        assert_eq!(client.codec_stats().progressive, count(1, 16 * 20));
+        assert_eq!(counted(client.codec_stats().progressive), (1, 16 * 20));
 
         // A stream with no tiles is a picture that covers nothing.
         wire_progressive(&mut client, vec![0xFF; 3]).unwrap();
-        assert_eq!(client.codec_stats().progressive, count(2, 16 * 20));
+        assert_eq!(counted(client.codec_stats().progressive), (2, 16 * 20));
 
         assert_eq!(client.codec_stats().avc420, CodecCount::default());
         assert_eq!(client.codec_stats().remote_fx, CodecCount::default());
@@ -4096,7 +4129,7 @@ mod tests {
                 rectangles: vec![area(0, 0, 10, 10), area(20, 20, 24, 22)],
             }))
             .unwrap();
-        assert_eq!(client.codec_stats().solid_fill, count(1, 108));
+        assert_eq!(counted(client.codec_stats().solid_fill), (1, 108));
 
         client
             .handle_pdu(GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
@@ -4106,7 +4139,7 @@ mod tests {
                 destination_points: vec![crate::pdu::Point { x: 10, y: 10 }, crate::pdu::Point { x: 30, y: 30 }],
             }))
             .unwrap();
-        assert_eq!(client.codec_stats().surface_to_surface, count(1, 64));
+        assert_eq!(counted(client.codec_stats().surface_to_surface), (1, 64));
 
         // The cache tile's size comes from the slot, not the PDU.
         client
@@ -4129,11 +4162,11 @@ mod tests {
             })
         };
         client.handle_pdu(paste(3)).unwrap();
-        assert_eq!(client.codec_stats().cache_to_surface, count(1, 90));
+        assert_eq!(counted(client.codec_stats().cache_to_surface), (1, 90));
 
         // An empty slot paints nothing, but is still a command.
         client.handle_pdu(paste(4)).unwrap();
-        assert_eq!(client.codec_stats().cache_to_surface, count(2, 90));
+        assert_eq!(counted(client.codec_stats().cache_to_surface), (2, 90));
 
         // Surface and cache commands are not pictures.
         let stats = client.codec_stats();
@@ -4175,6 +4208,6 @@ mod tests {
             }))
             .unwrap();
 
-        assert_eq!(client.codec_stats().planar, count(1, 16));
+        assert_eq!(counted(client.codec_stats().planar), (1, 16));
     }
 }
