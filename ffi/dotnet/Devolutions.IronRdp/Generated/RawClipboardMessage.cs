@@ -12,6 +12,9 @@ internal partial struct ClipboardMessage
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClipboardMessage_new_initiate_file_copy", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern ClipboardMessage* NewInitiateFileCopy(FileDescriptorList* files);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClipboardMessage_new_initiate_file_copy_with_formats", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern ClipboardMessage* NewInitiateFileCopyWithFormats(FileDescriptorList* files, ClipboardFormatIterator* formats);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ClipboardMessage_new_file_contents_request", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern ClipboardMessage* NewFileContentsRequest(uint streamId, int index, [MarshalAs(UnmanagedType.U1)] bool sizeRequest, ulong position, uint requestedSize, [MarshalAs(UnmanagedType.U1)] bool hasDataId, uint dataId);
 

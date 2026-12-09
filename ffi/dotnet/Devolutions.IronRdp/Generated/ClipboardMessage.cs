@@ -246,6 +246,32 @@ public partial class ClipboardMessage: IDisposable
     /// <returns>
     /// A <c>ClipboardMessage</c> allocated on Rust side.
     /// </returns>
+    public static ClipboardMessage NewInitiateFileCopyWithFormats(FileDescriptorList files, ClipboardFormatIterator formats)
+    {
+        unsafe
+        {
+            if (files == null) throw new ArgumentNullException(nameof(files));
+            if (formats == null) throw new ArgumentNullException(nameof(formats));
+            BorrowLease<Raw.FileDescriptorList>? filesLease = null;
+            BorrowLease<Raw.ClipboardFormatIterator>? formatsLease = null;
+            try
+            {
+                filesLease = files._diplomatHandle.Lease(BorrowKind.Shared);
+                formatsLease = formats._diplomatHandle.Lease(BorrowKind.Shared);
+                Raw.ClipboardMessage* result = Raw.ClipboardMessage.NewInitiateFileCopyWithFormats(filesLease!.Ptr, formatsLease!.Ptr);
+                return new ClipboardMessage(result);
+            }
+            finally
+            {
+                filesLease?.Release();
+                formatsLease?.Release();
+            }
+        }
+    }
+
+    /// <returns>
+    /// A <c>ClipboardMessage</c> allocated on Rust side.
+    /// </returns>
     public static ClipboardMessage NewFileContentsRequest(uint streamId, int index, bool sizeRequest, ulong position, uint requestedSize, bool hasDataId, uint dataId)
     {
         unsafe
