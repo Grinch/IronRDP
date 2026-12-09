@@ -1709,6 +1709,7 @@ impl GraphicsPipelineClient {
             // A tile position listed twice in one tileset is decoded once: the last occurrence is
             // the one that would remain painted.
             let mut seen = BTreeSet::new();
+            let mut visible_tiles = Vec::new();
             for tile in tile_set.tiles.iter().rev() {
                 if !seen.insert((tile.x, tile.y)) {
                     continue;
@@ -1722,42 +1723,53 @@ impl GraphicsPipelineClient {
                 if visible.is_empty() {
                     continue;
                 }
+                visible_tiles.push((tile, tile_left, tile_top, visible));
+            }
 
-                let pixels = self
+            // The tiles of a batch are decoded together, in parallel, and painted in the order above.
+            // A tile that fails ends the command after the tiles before it are painted, as when
+            // decoding them one by one.
+            for batch in visible_tiles.chunks(rfx::DECODE_BATCH_TILES) {
+                let tiles: Vec<_> = batch.iter().map(|(tile, ..)| *tile).collect();
+                let decoded = self
                     .rfx_tiles
-                    .decode(tile, &tile_set.quants, tile_set.entropy_algorithm)
-                    .map_err(|e| pdu_other_err!("RemoteFX tile decode", source: e))?;
+                    .decode_batch(&tiles, &tile_set.quants, tile_set.entropy_algorithm);
 
-                for rectangle in visible {
-                    let destination_rectangle = ExclusiveRectangle {
-                        left: rectangle.left,
-                        top: rectangle.top,
-                        right: rectangle.right + 1,
-                        bottom: rectangle.bottom + 1,
-                    };
-                    // INVARIANT: `destination_rectangle` lies within the 64x64 tile, so each edge is
-                    // at least the tile origin and at most 64 past it: the subtractions cannot
-                    // underflow and the results fit a `u16`.
-                    let local_edge = |edge: u16, origin: u32| {
-                        u16::try_from(u32::from(edge) - origin).expect("tile-local edge is at most 64")
-                    };
-                    let local = ExclusiveRectangle {
-                        left: local_edge(destination_rectangle.left, tile_left),
-                        top: local_edge(destination_rectangle.top, tile_top),
-                        right: local_edge(destination_rectangle.right, tile_left),
-                        bottom: local_edge(destination_rectangle.bottom, tile_top),
-                    };
-                    let update = BitmapUpdate {
-                        surface_id,
-                        width: destination_rectangle.right - destination_rectangle.left,
-                        height: destination_rectangle.bottom - destination_rectangle.top,
-                        destination_rectangle,
-                        codec_id: Codec1Type::RemoteFx,
-                        data: copy_frame_region(pixels, tile_size, &local),
-                    };
-                    self.compositor
-                        .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
-                    self.handler.on_bitmap_updated(&update);
+                for ((_, tile_left, tile_top, visible), pixels) in batch.iter().zip(decoded) {
+                    let pixels = pixels.map_err(|e| pdu_other_err!("RemoteFX tile decode", source: e))?;
+                    let (tile_left, tile_top) = (*tile_left, *tile_top);
+
+                    for rectangle in visible {
+                        let destination_rectangle = ExclusiveRectangle {
+                            left: rectangle.left,
+                            top: rectangle.top,
+                            right: rectangle.right + 1,
+                            bottom: rectangle.bottom + 1,
+                        };
+                        // INVARIANT: `destination_rectangle` lies within the 64x64 tile, so each edge is
+                        // at least the tile origin and at most 64 past it: the subtractions cannot
+                        // underflow and the results fit a `u16`.
+                        let local_edge = |edge: u16, origin: u32| {
+                            u16::try_from(u32::from(edge) - origin).expect("tile-local edge is at most 64")
+                        };
+                        let local = ExclusiveRectangle {
+                            left: local_edge(destination_rectangle.left, tile_left),
+                            top: local_edge(destination_rectangle.top, tile_top),
+                            right: local_edge(destination_rectangle.right, tile_left),
+                            bottom: local_edge(destination_rectangle.bottom, tile_top),
+                        };
+                        let update = BitmapUpdate {
+                            surface_id,
+                            width: destination_rectangle.right - destination_rectangle.left,
+                            height: destination_rectangle.bottom - destination_rectangle.top,
+                            destination_rectangle,
+                            codec_id: Codec1Type::RemoteFx,
+                            data: copy_frame_region(&pixels, tile_size, &local),
+                        };
+                        self.compositor
+                            .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
+                        self.handler.on_bitmap_updated(&update);
+                    }
                 }
             }
         }
