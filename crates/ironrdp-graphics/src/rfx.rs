@@ -178,7 +178,40 @@ impl TileDecoder {
 
         Ok(&self.output)
     }
+
+    /// Decode several tiles and return the pixels of each, in the order given.
+    ///
+    /// The tiles are independent, so with the `parallel` feature they are decoded on the rayon thread
+    /// pool (each worker with scratch buffers of its own) when the batch holds at least two. Each
+    /// result is the same as [`Self::decode`] gives for that tile. The pixels of the whole batch are
+    /// held at once, so callers with many tiles pass them in batches of [`DECODE_BATCH_TILES`].
+    pub fn decode_batch(
+        &mut self,
+        tiles: &[&Tile<'_>],
+        quants: &[Quant],
+        entropy_algorithm: EntropyAlgorithm,
+    ) -> Vec<Result<Vec<u8>, RfxDecodeError>> {
+        #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+        if 2 <= tiles.len() {
+            use rayon::prelude::*;
+
+            return tiles
+                .par_iter()
+                .map_init(TileDecoder::new, |decoder, tile| {
+                    decoder.decode(tile, quants, entropy_algorithm).map(<[u8]>::to_vec)
+                })
+                .collect();
+        }
+
+        tiles
+            .iter()
+            .map(|tile| self.decode(tile, quants, entropy_algorithm).map(<[u8]>::to_vec))
+            .collect()
+    }
 }
+
+/// How many tiles to pass [`TileDecoder::decode_batch`] at once: 64 tiles hold 1 MiB of pixels.
+pub const DECODE_BATCH_TILES: usize = 64;
 
 /// One frame of a RemoteFX message: its region and its tileset, with the tiles still encoded.
 #[derive(Debug, Clone)]

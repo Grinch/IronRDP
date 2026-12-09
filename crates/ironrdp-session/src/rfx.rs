@@ -2,7 +2,7 @@ use core::cmp::min;
 
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::rectangle_processing::Region;
-use ironrdp_graphics::rfx::{TILE_SIZE, TileDecoder};
+use ironrdp_graphics::rfx::{DECODE_BATCH_TILES, TILE_SIZE, TileDecoder};
 use ironrdp_pdu::codecs::rfx::{self, EntropyAlgorithm, RfxRectangle, Tile};
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::{Decode as _, ReadCursor, decode_cursor};
@@ -150,30 +150,40 @@ impl DecodingContext {
 
         let mut final_update_rectangle = clipping_rectangles.extents.clone();
 
-        for (update_rectangle, tile) in tiles_to_rectangles(tile_set.tiles.as_slice(), destination).zip(&tile_set.tiles)
-        {
-            let Some(update_rectangle) = update_rectangle else {
-                debug!(
-                    x = tile.x,
-                    y = tile.y,
-                    "Skipping tile placed past the u16 coordinate range"
-                );
-                continue;
-            };
+        let tiles: Vec<_> = tiles_to_rectangles(tile_set.tiles.as_slice(), destination)
+            .zip(&tile_set.tiles)
+            .filter_map(|(update_rectangle, tile)| {
+                if update_rectangle.is_none() {
+                    debug!(
+                        x = tile.x,
+                        y = tile.y,
+                        "Skipping tile placed past the u16 coordinate range"
+                    );
+                }
+                update_rectangle.map(|update_rectangle| (tile, update_rectangle))
+            })
+            .collect();
 
-            let tile_output = self
+        // The tiles of a batch are decoded together, in parallel, and applied in order. A tile that
+        // fails ends the frame after the tiles before it are applied, as when decoding one by one.
+        for batch in tiles.chunks(DECODE_BATCH_TILES) {
+            let batch_tiles: Vec<_> = batch.iter().map(|(tile, _)| *tile).collect();
+            let decoded = self
                 .tile_decoder
-                .decode(tile, &tile_set.quants, entropy_algorithm)
-                .map_err(|e| custom_err!("decode_tile", e))?;
+                .decode_batch(&batch_tiles, &tile_set.quants, entropy_algorithm);
 
-            let current_update_rectangle = image.apply_tile(
-                tile_output,
-                PixelFormat::RgbA32,
-                &clipping_rectangles,
-                &update_rectangle,
-            )?;
+            for ((_, update_rectangle), tile_output) in batch.iter().zip(decoded) {
+                let tile_output = tile_output.map_err(|e| custom_err!("decode_tile", e))?;
 
-            final_update_rectangle = final_update_rectangle.union(&current_update_rectangle);
+                let current_update_rectangle = image.apply_tile(
+                    &tile_output,
+                    PixelFormat::RgbA32,
+                    &clipping_rectangles,
+                    update_rectangle,
+                )?;
+
+                final_update_rectangle = final_update_rectangle.union(&current_update_rectangle);
+            }
         }
 
         Ok((frame_begin.index, final_update_rectangle))
