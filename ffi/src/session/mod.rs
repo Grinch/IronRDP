@@ -20,6 +20,55 @@ fn encode_slow_path_orders_update(
     Ok(update)
 }
 
+/// A snapshot of the graphics pipeline's per-codec counts; zeros while its channel is not open.
+fn graphics_codec_stats(stage: &ironrdp::session::ActiveStage) -> ffi::GraphicsCodecStats {
+    let channel = stage.get_dvc::<ironrdp_egfx::client::GraphicsPipelineClient>();
+    let available = channel.is_some();
+    let stats = channel.map(|gfx| gfx.processor().codec_stats()).unwrap_or_default();
+
+    ffi::GraphicsCodecStats {
+        available,
+        h264_offered: stats.h264_offered,
+        uncompressed_pictures: stats.uncompressed.pictures,
+        uncompressed_pixels: stats.uncompressed.pixels,
+        uncompressed_nanos: stats.uncompressed.nanos,
+        remote_fx_pictures: stats.remote_fx.pictures,
+        remote_fx_pixels: stats.remote_fx.pixels,
+        remote_fx_nanos: stats.remote_fx.nanos,
+        clear_codec_pictures: stats.clear_codec.pictures,
+        clear_codec_pixels: stats.clear_codec.pixels,
+        clear_codec_nanos: stats.clear_codec.nanos,
+        planar_pictures: stats.planar.pictures,
+        planar_pixels: stats.planar.pixels,
+        planar_nanos: stats.planar.nanos,
+        avc420_pictures: stats.avc420.pictures,
+        avc420_pixels: stats.avc420.pixels,
+        avc420_nanos: stats.avc420.nanos,
+        alpha_pictures: stats.alpha.pictures,
+        alpha_pixels: stats.alpha.pixels,
+        alpha_nanos: stats.alpha.nanos,
+        avc444_pictures: stats.avc444.pictures,
+        avc444_pixels: stats.avc444.pixels,
+        avc444_nanos: stats.avc444.nanos,
+        avc444v2_pictures: stats.avc444v2.pictures,
+        avc444v2_pixels: stats.avc444v2.pixels,
+        avc444v2_nanos: stats.avc444v2.nanos,
+        progressive_pictures: stats.progressive.pictures,
+        progressive_pixels: stats.progressive.pixels,
+        progressive_nanos: stats.progressive.nanos,
+        solid_fill_commands: stats.solid_fill.pictures,
+        solid_fill_pixels: stats.solid_fill.pixels,
+        solid_fill_nanos: stats.solid_fill.nanos,
+        surface_to_surface_commands: stats.surface_to_surface.pictures,
+        surface_to_surface_pixels: stats.surface_to_surface.pixels,
+        surface_to_surface_nanos: stats.surface_to_surface.nanos,
+        cache_to_surface_commands: stats.cache_to_surface.pictures,
+        cache_to_surface_pixels: stats.cache_to_surface.pixels,
+        cache_to_surface_nanos: stats.cache_to_surface.nanos,
+        h264_convert_nanos: stats.h264_convert_nanos,
+    }
+}
+
 #[diplomat::bridge]
 pub mod ffi {
     use std::collections::VecDeque;
@@ -69,6 +118,69 @@ pub mod ffi {
         pub multipen: bool,
         /// The server paused input transmission; pending frames are held until it resumes.
         pub suspended: bool,
+    }
+
+    /// What the server has drawn through the graphics pipeline ([MS-RDPEGFX]) since the connection
+    /// started, counted by codec. Each `_pictures` field counts drawing commands and each `_pixels`
+    /// field the pixels they cover. Each `_nanos` field is the time spent handling them: decoding and
+    /// compositing, measured on the session's read loop.
+    ///
+    /// The counts only grow, so a client gets rates by subtracting an earlier snapshot. They are all
+    /// zero, and `available` is false, until the server has opened the graphics channel.
+    /// A picture counts when it arrives, whether or not it then decodes. Progressive counts the tiles
+    /// that decoded. `SolidFill`, `SurfaceToSurface` and `CacheToSurface` commands are counted as well;
+    /// they carry no codec, and `CacheToSurface` repeats pixels the server sent earlier.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+    pub struct GraphicsCodecStats {
+        /// The graphics channel is open. False when it was never attached or the server did not open it.
+        pub available: bool,
+        /// The AVC capability sets were offered to the server, because an H.264 decoder started.
+        /// The server still decides whether to use them: check the `avc420` and `avc444` counts.
+        pub h264_offered: bool,
+        pub uncompressed_pictures: u64,
+        pub uncompressed_pixels: u64,
+        pub uncompressed_nanos: u64,
+        pub remote_fx_pictures: u64,
+        pub remote_fx_pixels: u64,
+        pub remote_fx_nanos: u64,
+        pub clear_codec_pictures: u64,
+        pub clear_codec_pixels: u64,
+        pub clear_codec_nanos: u64,
+        pub planar_pictures: u64,
+        pub planar_pixels: u64,
+        pub planar_nanos: u64,
+        /// H.264 AVC420.
+        pub avc420_pictures: u64,
+        pub avc420_pixels: u64,
+        pub avc420_nanos: u64,
+        pub alpha_pictures: u64,
+        pub alpha_pixels: u64,
+        pub alpha_nanos: u64,
+        /// H.264 AVC444.
+        pub avc444_pictures: u64,
+        pub avc444_pixels: u64,
+        pub avc444_nanos: u64,
+        /// H.264 AVC444v2.
+        pub avc444v2_pictures: u64,
+        pub avc444v2_pixels: u64,
+        pub avc444v2_nanos: u64,
+        /// RemoteFX Progressive.
+        pub progressive_pictures: u64,
+        pub progressive_pixels: u64,
+        pub progressive_nanos: u64,
+        pub solid_fill_commands: u64,
+        pub solid_fill_pixels: u64,
+        pub solid_fill_nanos: u64,
+        pub surface_to_surface_commands: u64,
+        pub surface_to_surface_pixels: u64,
+        pub surface_to_surface_nanos: u64,
+        pub cache_to_surface_commands: u64,
+        pub cache_to_surface_pixels: u64,
+        pub cache_to_surface_nanos: u64,
+        /// Nanoseconds of the `avc420` and `avc444` figures spent converting decoded YUV to RGBA; part of those
+        /// figures, not extra.
+        pub h264_convert_nanos: u64,
     }
 
     impl ActiveStageOutputIterator {
@@ -350,6 +462,13 @@ pub mod ffi {
                 multipen: state.multipen,
                 suspended: state.suspended,
             }
+        }
+
+        /// What the server has drawn through the graphics pipeline so far, by codec. See
+        /// `GraphicsCodecStats`; all zero until the graphics channel opens.
+        #[diplomat::attr(auto, getter = "graphics_codec_stats")]
+        pub fn get_graphics_codec_stats(&self) -> GraphicsCodecStats {
+            super::graphics_codec_stats(&self.0)
         }
 
         /// Encodes the oldest frames pending in `touches` as one `RDPINPUT_TOUCH_EVENT_PDU` on the

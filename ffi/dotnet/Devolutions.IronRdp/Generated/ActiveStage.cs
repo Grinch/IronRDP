@@ -77,6 +77,27 @@ public partial class ActiveStage: IDisposable
         }
     }
 
+    public GraphicsCodecStats GraphicsCodecStats
+    {
+        get
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ActiveStage>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                    Raw.GraphicsCodecStats result = Raw.ActiveStage.GetGraphicsCodecStats(selfLease!.Ptr);
+                    return GraphicsCodecStats.FromFFI(result);
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
     public RdpeiInputState RdpeiInputState
     {
         get

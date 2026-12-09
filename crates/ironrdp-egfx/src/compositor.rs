@@ -736,6 +736,12 @@ impl Compositor {
         }
     }
 
+    /// Pixels in the bitmap a cache slot holds, or `None` if the slot is empty.
+    pub(crate) fn cache_tile_pixels(&self, cache_slot: u16) -> Option<u64> {
+        let tile = self.cache.get(&cache_slot)?;
+        Some(u64::from(tile.width) * u64::from(tile.height))
+    }
+
     /// Evict a cache slot (`EvictCacheEntry`).
     pub(crate) fn evict_cache_entry(&mut self, cache_slot: u16) {
         if let Some(tile) = self.cache.remove(&cache_slot) {

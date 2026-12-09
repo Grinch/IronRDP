@@ -48,6 +48,9 @@ internal partial struct ActiveStage
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStage_get_rdpei_input_state", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern RdpeiInputState GetRdpeiInputState(ActiveStage* handle);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStage_get_graphics_codec_stats", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern GraphicsCodecStats GetGraphicsCodecStats(ActiveStage* handle);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStage_encode_rdpei_touch", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultVecU8IronRdpError EncodeRdpeiTouch(ActiveStage* handle, TouchFrameBuilder* touches);
 
