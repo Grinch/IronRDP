@@ -76,10 +76,10 @@ pub mod ffi {
 
         /// Tells the remote that the local clipboard changed, after the application wrote it itself.
         ///
-        /// A change made while the application's window is active is taken for one the remote made
-        /// and not sent, so text the application copies on its own (a "Copy" button) reaches the
-        /// remote only through this. Nothing is sent if the clipboard holds what the remote copied,
-        /// or the change was already sent.
+        /// Changes of the clipboard are announced on their own, whichever application made them;
+        /// this sends what the application just wrote without waiting for the change notification.
+        /// Nothing is sent if the clipboard holds what the remote copied, is marked as not to be
+        /// processed by clipboard monitors, or the change was already sent.
         ///
         /// It posts a message to the clipboard window, which handles it on the thread that created
         /// `WinCliprdr`, so it can be called from any thread, and does not wait.

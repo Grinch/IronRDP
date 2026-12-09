@@ -1,10 +1,12 @@
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::ffi::c_void;
 use core::ptr::with_exposed_provenance;
+use core::time::Duration;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use ironrdp_cliprdr::backend::ClipboardMessage;
 use ironrdp_cliprdr::pdu::{
@@ -20,8 +22,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Ole::{OleGetClipboard, OleSetClipboard, OleUninitialize};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
-    WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
+    KillTimer, SetTimer, WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
 };
 use windows::core::{HRESULT, Interface as _};
 
@@ -49,6 +50,18 @@ const HELD_UPDATE_CHECK_MS: u32 = 500;
 /// Checks whether the remote gave up on files it was reading from here.
 const IDT_UPLOAD_CHECK: usize = 3;
 const UPLOAD_CHECK_MS: u32 = 1_000;
+/// Waits for a burst of local clipboard changes to end before reading the clipboard.
+const IDT_CLIPBOARD_SETTLE: usize = 4;
+/// Applications often write the clipboard in several `OpenClipboard` sessions a few milliseconds
+/// apart, such as an image and then the file it was saved to: the clipboard is read once nothing
+/// has changed for this long.
+const SETTLE_QUIET: Duration = Duration::from_millis(30);
+/// The longest a burst is waited out, counted from its first change, so that a writer that never
+/// pauses is still announced.
+const SETTLE_CAP: Duration = Duration::from_millis(250);
+/// Clipboard managers and history skip content that carries this format; password managers set
+/// it on what they copy.
+const EXCLUDE_FROM_MONITORS_FORMAT: &str = "ExcludeClipboardContentFromMonitorProcessing";
 
 /// Files found on the local clipboard, before they are turned into a [`LocalFileSource`].
 enum LocalClipboardFiles {
@@ -215,10 +228,14 @@ impl WinClipboardImpl {
 
         if let Some(source) = files.and_then(|files| self.local_file_source(files)) {
             let descriptors = source.descriptors();
-            debug!(file_count = descriptors.len(), "Offering local files to the remote");
             self.local_files.offer(Some(Rc::new(source)));
             // An image saved to a file is on the clipboard as a picture too: offer both.
             let image_formats = image_formats_beside_files(&formats);
+            debug!(
+                file_count = descriptors.len(),
+                formats = ?format_names(&image_formats),
+                "Announced local files to the remote"
+            );
             if image_formats.is_empty() {
                 return Ok(Some(ClipboardMessage::SendInitiateFileCopy(descriptors)));
             }
@@ -237,6 +254,8 @@ impl WinClipboardImpl {
         let mut filtered_format_ids = formats.iter().map(|f| f.id()).collect::<HashSet<_, _>>();
         filter_format_ids(&mut filtered_format_ids);
         formats.retain(|format| filtered_format_ids.contains(&format.id()));
+
+        debug!(file_count = 0, formats = ?format_names(&formats), "Announced local clipboard formats to the remote");
 
         Ok(Some(ClipboardMessage::SendInitiateCopy(formats)))
     }
@@ -774,6 +793,17 @@ impl WinClipboardImpl {
     }
 }
 
+/// The names of `formats` for logs, with the id for one that has none.
+fn format_names(formats: &[ClipboardFormat]) -> Vec<String> {
+    formats
+        .iter()
+        .map(|format| match format.name() {
+            Some(name) => name.value().to_owned(),
+            None => format!("#{}", format.id().value()),
+        })
+        .collect()
+}
+
 fn filter_format_ids(formats: &mut HashSet<ClipboardFormatId>) {
     let has_non_utf16_formats =
         formats.contains(&ClipboardFormatId::CF_TEXT) || formats.contains(&ClipboardFormatId::CF_OEMTEXT);
@@ -821,13 +851,16 @@ fn is_current_ole_clipboard(data_object: &IDataObject) -> bool {
 /// freed under it, even when the clipboard is dropped from within one of its calls.
 pub(crate) struct ClipboardWindowState {
     inner: UnsafeCell<WinClipboardImpl>,
+    window: HWND,
     busy: Cell<bool>,
-    window_is_active: Cell<bool>,
+    /// When the burst of changes being waited out began; `None` when no change is waiting.
+    settle_started: Cell<Option<Instant>>,
     /// The clipboard's sequence number when a change was last sent to the remote; zero before any.
     announced_sequence: Cell<u32>,
+    /// Local id of the format that keeps a copy from clipboard monitors; `None` if it couldn't be registered.
+    exclude_from_monitors: Option<u32>,
     missed_backend_events: Cell<u32>,
-    missed_clipboard_update: Cell<bool>,
-    missed_announce: Cell<bool>,
+    missed_settle_timer: Cell<bool>,
     missed_retry_timer: Cell<bool>,
     missed_render_formats: RefCell<Vec<ClipboardFormatId>>,
     /// The clipboard was dropped while a handler was busy: the outermost one tears it down.
@@ -837,22 +870,15 @@ pub(crate) struct ClipboardWindowState {
 
 impl ClipboardWindowState {
     pub(crate) fn new(inner: WinClipboardImpl) -> Self {
-        // A background clipboard host may never receive an activation message.
-        let mut foreground_process = 0;
-        // SAFETY: GetForegroundWindow has no preconditions.
-        let foreground_window = unsafe { GetForegroundWindow() };
-        // SAFETY: The output is writable; a missing foreground window leaves the process ID at zero.
-        unsafe { GetWindowThreadProcessId(foreground_window, Some(&mut foreground_process)) };
-        let window_is_active = foreground_process == std::process::id();
-
         Self {
+            window: inner.window,
             inner: UnsafeCell::new(inner),
             busy: Cell::new(false),
-            window_is_active: Cell::new(window_is_active),
+            settle_started: Cell::new(None),
             announced_sequence: Cell::new(0),
+            exclude_from_monitors: register_format_name(EXCLUDE_FROM_MONITORS_FORMAT).map(|id| id.value()),
             missed_backend_events: Cell::new(0),
-            missed_clipboard_update: Cell::new(false),
-            missed_announce: Cell::new(false),
+            missed_settle_timer: Cell::new(false),
             missed_retry_timer: Cell::new(false),
             missed_render_formats: RefCell::new(Vec::new()),
             teardown_requested: Cell::new(false),
@@ -878,10 +904,8 @@ impl ClipboardWindowState {
             if self.missed_backend_events.get() != 0 {
                 self.missed_backend_events.set(self.missed_backend_events.get() - 1);
                 ctx.handle_backend_event();
-            } else if self.missed_clipboard_update.replace(false) {
-                self.on_clipboard_update(ctx);
-            } else if self.missed_announce.replace(false) {
-                self.on_announce(ctx);
+            } else if self.missed_settle_timer.replace(false) {
+                self.on_settled(ctx);
             } else if self.missed_retry_timer.replace(false) {
                 ctx.handle_retry_timer();
             } else {
@@ -898,36 +922,76 @@ impl ClipboardWindowState {
         Some(result)
     }
 
-    fn on_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
-        // We need to send copy message from remote only when window is NOT active, because if
-        // it is active, then user wants to perform copy from remote instead. Also, we need to
-        // check that we are not the source of the clipboard change, because if we are,
-        // then we don't need to send copy message to remote.
-        if !(self.window_is_active.get() || ctx.owns_clipboard()) {
-            self.send_clipboard_update(ctx);
-        }
-    }
-
-    /// The embedder wrote the clipboard itself, which the activity rule can't tell from a change
-    /// the remote made: it is announced regardless of it.
-    fn on_announce(&self, ctx: &mut WinClipboardImpl) {
-        if ctx.owns_clipboard() {
-            return;
-        }
-
-        // Already sent for this very change: the application was not in front after all.
+    /// The clipboard changed, or the embedder says it wrote it: waits for the writer to finish.
+    ///
+    /// Applications write the clipboard in several sessions a few milliseconds apart, so the
+    /// first change of a burst isn't the whole copy. Each change restarts a short timer, up to a
+    /// cap from the first, and the clipboard is read when it fires (see [`Self::on_settled`]).
+    ///
+    /// This needs no access to the implementation, so it also runs while a handler is busy.
+    fn on_clipboard_changed(&self, what: &str) {
         // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
         let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence != 0 && sequence == self.announced_sequence.get() {
+        debug!(sequence, what, "Local clipboard change seen");
+
+        let now = Instant::now();
+        let started = match self.settle_started.get() {
+            Some(started) => started,
+            None => {
+                self.settle_started.set(Some(now));
+                now
+            }
+        };
+        let wait = SETTLE_QUIET.min(SETTLE_CAP.saturating_sub(now.saturating_duration_since(started)));
+        let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+
+        // SAFETY: `SetTimer` is always safe to call when `hwnd` is a valid window handle. Setting
+        // a timer that already exists restarts it.
+        unsafe { SetTimer(Some(self.window), IDT_CLIPBOARD_SETTLE, wait_ms, None) };
+    }
+
+    /// A burst of clipboard changes ended: announces what the clipboard holds now, unless it
+    /// can't or shouldn't go to the remote.
+    ///
+    /// Whether the application is in front plays no part: the clipboard doesn't say who copied
+    /// into it, but what it holds does. The remote's own data (`owns_clipboard`) isn't offered
+    /// back, a copy marked as to be left alone by clipboard monitors (a password) isn't offered
+    /// either, and neither is a change that was already sent.
+    fn on_settled(&self, ctx: &mut WinClipboardImpl) {
+        self.settle_started.set(None);
+        // SAFETY: `KillTimer` is always safe to call when `hwnd` is a valid window handle.
+        if let Err(error) = unsafe { KillTimer(Some(self.window), IDT_CLIPBOARD_SETTLE) } {
+            debug!(%error, "Failed to stop the clipboard settle timer");
+        }
+
+        // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+
+        if ctx.owns_clipboard() {
+            debug!(
+                sequence,
+                "Local clipboard change skipped: it holds data from the remote"
+            );
             return;
         }
 
-        self.send_clipboard_update(ctx);
-    }
+        if sequence != 0 && sequence == self.announced_sequence.get() {
+            debug!(sequence, "Local clipboard change skipped: already announced");
+            return;
+        }
 
-    fn send_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
-        // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
-        self.announced_sequence.set(unsafe { GetClipboardSequenceNumber() });
+        if self.exclude_from_monitors.is_some_and(|format| {
+            // SAFETY: `IsClipboardFormatAvailable` is always safe to call.
+            unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+        }) {
+            debug!(
+                sequence,
+                "Local clipboard change skipped: marked as excluded from clipboard monitors"
+            );
+            return;
+        }
+
+        self.announced_sequence.set(sequence);
         ctx.handle_event(BackendEvent::ClipboardUpdated);
     }
 }
@@ -1021,25 +1085,14 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
             // SAFETY: `DefSubclassProc` is always safe to call in context of subclass event loop
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
-        // We need to keep track of window state to distinguish between local and remote copy
-        WM_ACTIVATE | WM_ACTIVATEAPP => {
-            state
-                .window_is_active
-                .set(wparam.0 != usize::try_from(WA_INACTIVE).expect("WA_INACTIVE fits into usize"));
-            LRESULT(0)
-        }
         // Sent by the OS when OS clipboard content is changed
         WM_CLIPBOARDUPDATE => {
-            if state.with_impl(|ctx, state| state.on_clipboard_update(ctx)).is_none() {
-                state.missed_clipboard_update.set(true);
-            }
+            state.on_clipboard_changed("update");
             LRESULT(0)
         }
         // Posted by `WinClipboard::announce_local_change`: the embedder wrote the clipboard itself.
         WM_CLIPRDR_ANNOUNCE => {
-            if state.with_impl(|ctx, state| state.on_announce(ctx)).is_none() {
-                state.missed_announce.set(true);
-            }
+            state.on_clipboard_changed("announce");
             LRESULT(0)
         }
         // Sent by the OS when delay-rendered data is requested for rendering.
@@ -1088,6 +1141,13 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
         // Repeats until the held change goes out; one missed while busy comes round again.
         WM_TIMER if wparam.0 == IDT_UPLOAD_CHECK => {
             let _ = state.with_impl(|ctx, _| ctx.handle_upload_check());
+            LRESULT(0)
+        }
+        // Once per burst of local changes; one missed while busy is handled when the handler returns.
+        WM_TIMER if wparam.0 == IDT_CLIPBOARD_SETTLE => {
+            if state.with_impl(|ctx, state| state.on_settled(ctx)).is_none() {
+                state.missed_settle_timer.set(true);
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == IDT_CLIPBOARD_HELD => {
