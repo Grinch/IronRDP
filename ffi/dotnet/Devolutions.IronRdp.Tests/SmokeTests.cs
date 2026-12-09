@@ -717,6 +717,51 @@ internal static class SmokeTests
             Equal(7u, BitConverter.ToUInt32(acknowledged[0].Frame, acknowledged[0].At + 12), "acknowledged frame");
         });
 
+        // oracle: spec MS-RDPEGFX §2.2.2.1 (RDPGFX_WIRE_TO_SURFACE_PDU_1 with codecId 0x0000, uncompressed, draws the
+        // bitmap into its destination rectangle, exclusive right and bottom) and §2.2.2.4 (RDPGFX_SOLIDFILL_PDU): the
+        // areas below are the rectangles' widths times heights
+        yield return ("the graphics pipeline counts what the server draws by codec", () =>
+        {
+            var (stage, image) = ConnectedStage(8, 4, graphicsPipeline: true);
+            var before = stage.GraphicsCodecStats;
+            True(!before.Available, "no graphics channel before the server opens it");
+            Equal(0UL, before.UncompressedPictures + before.SolidFillCommands + before.Avc420Pictures, "nothing counted yet");
+
+            ProcessFrame(stage, image, DrdynvcServerPdu(DrdynvcCapsVersion1));
+            ProcessFrame(stage, image, DrdynvcServerPdu(DrdynvcGraphicsCreateRequest));
+            ProcessFrame(stage, image, GraphicsServerPdu(GfxCapsConfirmVersion8));
+            True(stage.GraphicsCodecStats.Available, "the channel is open");
+            True(!stage.GraphicsCodecStats.H264Offered, "H.264 is not offered when the connector is told not to");
+
+            var bitmap = new List<byte>();
+            bitmap.AddRange(BitConverter.GetBytes((ushort)1)); // surface 1
+            bitmap.AddRange(BitConverter.GetBytes((ushort)0)); // RDPGFX_CODECID_UNCOMPRESSED
+            bitmap.Add(0x20); // PIXEL_FORMAT_XRGB_8888
+            foreach (ushort edge in new ushort[] { 2, 1, 6, 3 }) // (2, 1)-(6, 3): 4 x 2
+            {
+                bitmap.AddRange(BitConverter.GetBytes(edge));
+            }
+
+            bitmap.AddRange(BitConverter.GetBytes(32u));
+            bitmap.AddRange(new byte[4 * 2 * 4]);
+
+            ProcessFrame(stage, image, GraphicsServerPdu(
+                GfxResetGraphics(16, 6),
+                GfxPdu(0x0009, 0x01, 0x00, 0x10, 0x00, 0x06, 0x00, 0x20),
+                GfxPdu(0x000F, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+                GfxPdu(0x000B, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00),
+                GfxPdu(0x0001, bitmap.ToArray()),
+                GfxPdu(0x0004, 0x01, 0x00, 0x30, 0x20, 0x10, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x06, 0x00),
+                GfxPdu(0x000C, 0x07, 0x00, 0x00, 0x00)));
+
+            var stats = stage.GraphicsCodecStats;
+            Equal((1UL, 8UL), (stats.UncompressedPictures, stats.UncompressedPixels), "uncompressed pictures and pixels");
+            Equal((1UL, 96UL), (stats.SolidFillCommands, stats.SolidFillPixels), "solid fill commands and pixels");
+            Equal(0UL, stats.Avc420Pictures + stats.Avc444Pictures + stats.Avc444v2Pictures + stats.ProgressivePictures
+                + stats.RemoteFxPictures + stats.ClearCodecPictures + stats.PlanarPictures + stats.AlphaPictures, "other codecs");
+            Equal(0UL, stats.SurfaceToSurfaceCommands + stats.CacheToSurfaceCommands, "copies");
+        });
+
         if (OperatingSystem.IsWindows())
         {
             yield return ("windows clipboard with file transfer starts idle", () =>

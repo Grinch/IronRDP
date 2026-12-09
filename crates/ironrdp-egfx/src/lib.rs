@@ -12,3 +12,4 @@ pub mod decode;
 pub mod encode;
 pub mod pdu;
 pub mod server;
+pub mod stats;
