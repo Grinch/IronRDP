@@ -17,6 +17,7 @@ use core::time::Duration;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 use std::{fs, thread};
@@ -32,20 +33,23 @@ use ironrdp_cliprdr_native::WinClipboard;
 use ironrdp_cliprdr_native::windows_file_list::{is_directory, is_file_list_format};
 use ironrdp_core::{IntoOwned as _, impl_as_any};
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HGLOBAL, HWND, LPARAM, SetLastError, WIN32_ERROR, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, HANDLE, HGLOBAL, HWND, LPARAM, SetLastError, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumThreadWindows, GetClassNameA, GetMessageW, GetWindowThreadProcessId, MSG, PostMessageW,
-    PostThreadMessageW, TranslateMessage, WM_ACTIVATEAPP, WM_APP, WM_QUIT,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, EnumThreadWindows, GetClassNameA, GetMessageW,
+    GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostMessageW, PostThreadMessageW, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_ACTIVATEAPP, WM_APP, WM_QUIT,
 };
 use windows::core::{BOOL, w};
 
@@ -471,14 +475,15 @@ impl Harness {
         unsafe { GetWindowThreadProcessId(owner, None) == self.gui_thread_id }
     }
 
-    /// Makes the clipboard window believe the application lost focus, as when the user switches
-    /// to another application to copy something there.
+    /// Sends the clipboard window the activation message of an application losing focus, as when
+    /// the user switches to another application to copy something there. The backend doesn't look
+    /// at activation: tests call this and `activate` to show that it makes no difference.
     fn deactivate(&self) {
         self.set_active(false);
     }
 
-    /// Makes the clipboard window believe the application is in front, as when the user copies
-    /// with one of its own buttons.
+    /// Sends the clipboard window the activation message of an application coming to the front,
+    /// as when the user copies with one of its own buttons or snips its own window.
     fn activate(&self) {
         self.set_active(true);
     }
@@ -505,6 +510,32 @@ impl Harness {
                 }
                 Ok(_) => {}
                 Err(_) => return false,
+            }
+        }
+    }
+
+    /// The format lists the server was told of for local copies: waits up to `first_wait` for the
+    /// first, then until `QUIET` passes without another. Empty lists (a cleared clipboard) don't count.
+    fn announcements(&self, first_wait: Duration) -> Vec<Vec<ClipboardFormat>> {
+        let mut lists = Vec::new();
+        let mut wait = first_wait;
+        while let Some(formats) = self.next_announcement(wait) {
+            lists.push(formats);
+            wait = QUIET;
+        }
+        lists
+    }
+
+    /// The next format list for a local copy the server is told of within `wait`.
+    fn next_announcement(&self, wait: Duration) -> Option<Vec<ClipboardFormat>> {
+        let deadline = Instant::now() + wait;
+        loop {
+            self.assert_no_errors();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(remaining) {
+                Ok(ServerEvent::RemoteCopy(formats)) if !formats.is_empty() => return Some(formats),
+                Ok(_) => {}
+                Err(_) => return None,
             }
         }
     }
@@ -1215,13 +1246,14 @@ fn background_clipboard_reports_changes_without_activation() {
     harness.assert_no_errors();
 }
 
-const SET_LOCAL_TEXT: &str = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::SetText('ironrdp-announced-copy')";
+const SET_LOCAL_TEXT: &str =
+    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::SetText('ironrdp-announced-copy')";
 
-// oracle: reference a change made while the window is active is taken for one the remote made, unless the
-// embedder says it wrote it itself, as when a button of the application copies text.
+// oracle: reference a copy made while the window is active (the user copied with one of its own
+// buttons, or snipped its window) is reported like any other, and announcing it as well adds nothing.
 #[test]
 #[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
-fn announced_local_copy_reaches_the_remote_while_active() {
+fn local_copy_reaches_the_remote_while_active() {
     if !enabled() {
         return;
     }
@@ -1232,17 +1264,16 @@ fn announced_local_copy_reaches_the_remote_while_active() {
     harness.synchronize();
 
     powershell(SET_LOCAL_TEXT);
-    harness.synchronize();
-    assert!(
-        !harness.text_copy_reported(QUIET),
-        "a change made while the window is active is not reported on its own"
-    );
-
-    harness.announce_local_change();
     assert!(
         harness.text_copy_reported(TIMEOUT),
-        "the announced copy was not reported"
+        "a copy made while the window is active was not reported"
     );
+    // Writing the text can raise the update more than once.
+    while harness.text_copy_reported(QUIET) {}
+
+    harness.announce_local_change();
+    harness.synchronize();
+    assert!(!harness.text_copy_reported(QUIET), "the same copy was reported twice");
 
     harness.command(LoopbackCommand::Paste(ClipboardFormatId::CF_UNICODETEXT));
     let response = harness.expect_format_data_response();
@@ -1417,4 +1448,487 @@ fn virtual_files_from_another_application_reach_the_remote() {
 
     first.assert_no_errors();
     second.assert_no_errors();
+}
+
+/// What another application puts on the clipboard, written the way screenshot tools and file
+/// managers do: from a window of its own, in one or more `OpenClipboard` sessions.
+struct ClipboardWriter {
+    window: HWND,
+}
+
+enum Item<'a> {
+    /// A 2x2 `CF_DIB`.
+    Dib,
+    /// The registered "PNG" format.
+    Png,
+    /// `CF_HDROP` and "Preferred DropEffect" (copy), as the shell writes them.
+    Files(&'a [&'a Path]),
+    Text(&'a str),
+    /// Password managers mark what they copy with this, to keep it out of clipboard history.
+    ExcludedFromMonitors,
+}
+
+impl ClipboardWriter {
+    fn new() -> Self {
+        // SAFETY: The predefined "STATIC" class needs no window procedure of ours.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("clipboard writer"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        Self { window }
+    }
+
+    /// One `OpenClipboard` session, retried while the backend reads the clipboard.
+    fn write(&self, empty: bool, items: &[Item<'_>]) {
+        wait_until("the writer can open the clipboard", || {
+            // SAFETY: Balanced by `CloseClipboard` below.
+            unsafe { OpenClipboard(Some(self.window)) }.is_ok()
+        });
+        if empty {
+            // SAFETY: This thread opened the clipboard for its own window.
+            unsafe { EmptyClipboard() }.unwrap();
+        }
+        for item in items {
+            match item {
+                Item::Dib => {
+                    let mut dib = Vec::new();
+                    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+                    dib.extend_from_slice(&2i32.to_le_bytes()); // biWidth
+                    dib.extend_from_slice(&2i32.to_le_bytes()); // biHeight
+                    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+                    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+                    dib.extend_from_slice(&[0; 4]); // biCompression: BI_RGB
+                    dib.extend_from_slice(&16u32.to_le_bytes()); // biSizeImage
+                    dib.extend_from_slice(&[0; 16]); // resolution and color counts
+                    dib.extend_from_slice(&[0x80; 16]); // four pixels
+                    Self::set(ClipboardFormatId::CF_DIB.value(), &dib);
+                }
+                Item::Png => Self::set(registered_format(w!("PNG")), b"\x89PNG\r\n\x1a\nnot really a picture"),
+                Item::Files(paths) => {
+                    let mut drop_files = Vec::new();
+                    drop_files.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+                    drop_files.extend_from_slice(&[0; 8]); // pt
+                    drop_files.extend_from_slice(&0u32.to_le_bytes()); // fNC
+                    drop_files.extend_from_slice(&1u32.to_le_bytes()); // fWide
+                    for path in *paths {
+                        for unit in path.as_os_str().to_string_lossy().encode_utf16() {
+                            drop_files.extend_from_slice(&unit.to_le_bytes());
+                        }
+                        drop_files.extend_from_slice(&[0; 2]);
+                    }
+                    drop_files.extend_from_slice(&[0; 2]);
+                    Self::set(ClipboardFormatId::CF_HDROP.value(), &drop_files);
+                    Self::set(registered_format(w!("Preferred DropEffect")), &1u32.to_le_bytes());
+                }
+                Item::Text(text) => {
+                    let utf16 = text
+                        .encode_utf16()
+                        .chain(core::iter::once(0))
+                        .flat_map(u16::to_le_bytes)
+                        .collect::<Vec<_>>();
+                    Self::set(ClipboardFormatId::CF_UNICODETEXT.value(), &utf16);
+                }
+                Item::ExcludedFromMonitors => Self::set(
+                    registered_format(w!("ExcludeClipboardContentFromMonitorProcessing")),
+                    &0u32.to_le_bytes(),
+                ),
+            }
+        }
+        // SAFETY: This thread opened the clipboard above.
+        unsafe { CloseClipboard() }.unwrap();
+    }
+
+    /// Hands `bytes` to the open clipboard, which owns the memory afterwards.
+    fn set(format: u32, bytes: &[u8]) {
+        // SAFETY: The block is sized for `bytes`, locked while written, and given to the clipboard.
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).unwrap();
+            let target = GlobalLock(memory);
+            assert!(!target.is_null());
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), target.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(memory);
+            SetClipboardData(format, Some(HANDLE(memory.0))).unwrap();
+        }
+    }
+}
+
+impl Drop for ClipboardWriter {
+    fn drop(&mut self) {
+        // SAFETY: The window was created on this thread.
+        let _ = unsafe { DestroyWindow(self.window) };
+    }
+}
+
+fn format_names(formats: &[ClipboardFormat]) -> Vec<String> {
+    formats
+        .iter()
+        .map(|format| match format.name() {
+            Some(name) => name.value().to_owned(),
+            None => format!("{:?}", format.id()),
+        })
+        .collect()
+}
+
+fn describe(announced: &[Vec<ClipboardFormat>]) -> Vec<Vec<String>> {
+    announced.iter().map(|formats| format_names(formats)).collect()
+}
+
+fn has_file_list(formats: &[ClipboardFormat]) -> bool {
+    formats.iter().any(is_file_list_format)
+}
+
+fn has_format(formats: &[ClipboardFormat], id: ClipboardFormatId) -> bool {
+    formats.iter().any(|format| format.id() == id)
+}
+
+fn has_png(formats: &[ClipboardFormat]) -> bool {
+    formats
+        .iter()
+        .any(|format| format.name().is_some_and(|name| name.value() == "PNG"))
+}
+
+/// A screenshot tool copies the image, then adds the saved file in a second `OpenClipboard` a few
+/// milliseconds later, without emptying the clipboard. Snipping the application's own window gives
+/// the foreground back to it before the writes.
+// oracle: reference behavior of a screenshot tool that wrote image and file in two sessions.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn image_then_files_in_two_writes_is_announced_once_while_active() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[Item::Text("before")]);
+    let files = TempDir::new();
+    let picture = files.path().join("snip.png");
+    fs::write(&picture, b"png").unwrap();
+
+    let harness = Harness::start();
+    harness.activate();
+    harness.synchronize();
+
+    writer.write(true, &[Item::Dib, Item::Png]);
+    thread::sleep(Duration::from_millis(6));
+    writer.write(false, &[Item::Files(&[&picture])]);
+
+    let announced = harness.announcements(TIMEOUT);
+    assert_eq!(
+        announced.len(),
+        1,
+        "one copy, one announcement: {:?}",
+        describe(&announced)
+    );
+    let formats = &announced[0];
+    assert!(has_file_list(formats), "{:?}", format_names(formats));
+    assert!(
+        has_format(formats, ClipboardFormatId::CF_DIB),
+        "{:?}",
+        format_names(formats)
+    );
+    assert!(has_png(formats), "{:?}", format_names(formats));
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn remote_owned_data_is_never_announced_back() {
+    if !enabled() {
+        return;
+    }
+
+    let harness = Harness::start();
+    harness.activate();
+
+    harness.command(LoopbackCommand::CopyFormats(
+        vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
+        "remote text".to_owned(),
+    ));
+    wait_until("remote text is on the clipboard", || {
+        harness.owns_clipboard() && clipboard_has(ClipboardFormatId::CF_UNICODETEXT.value())
+    });
+    harness.announce_local_change();
+    harness.synchronize();
+    assert!(
+        harness.announcements(QUIET * 2).is_empty(),
+        "remote text was announced back"
+    );
+
+    harness.deactivate();
+    harness.command(LoopbackCommand::CopyFiles(vec![ServedFile::file(
+        None,
+        "remote.bin",
+        100,
+        3,
+    )]));
+    wait_until("remote files are on the clipboard", || {
+        harness.owns_clipboard() && clipboard_has(registered_format(w!("FileGroupDescriptorW")))
+    });
+    harness.announce_local_change();
+    harness.synchronize();
+    assert!(
+        harness.announcements(QUIET * 2).is_empty(),
+        "remote files were announced back"
+    );
+    harness.assert_no_errors();
+}
+
+/// The remote copies `text`, and an application reads it, which fetches the data: what a
+/// clipboard manager does the moment the clipboard changes. The caller goes on straight away, so
+/// that what it does next comes right after the data arrived.
+fn remote_text_read_locally(harness: &Harness, text: &str) {
+    harness.command(LoopbackCommand::CopyFormats(
+        vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
+        text.to_owned(),
+    ));
+    wait_until("remote text is on the clipboard", || {
+        harness.owns_clipboard() && clipboard_has(ClipboardFormatId::CF_UNICODETEXT.value())
+    });
+    harness.synchronize();
+    assert_eq!(read_clipboard_text().as_deref(), Some(text));
+}
+
+// oracle: reference clipboard managers (Ditto, ClipboardFusion) put back what they read, as their
+// own, right after it changed; announcing that to the remote would let two of them ping-pong forever.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn remote_text_rewritten_identically_at_once_is_not_announced_back() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[]);
+    let harness = Harness::start();
+    harness.synchronize();
+
+    remote_text_read_locally(&harness, "remote text");
+    thread::sleep(Duration::from_millis(100));
+    writer.write(true, &[Item::Text("remote text")]);
+
+    assert!(
+        harness.announcements(QUIET * 2).is_empty(),
+        "the remote's own text was announced back"
+    );
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn other_text_written_at_once_over_remote_text_is_announced() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[]);
+    let harness = Harness::start();
+    harness.synchronize();
+
+    remote_text_read_locally(&harness, "remote text");
+    thread::sleep(Duration::from_millis(100));
+    writer.write(true, &[Item::Text("something else")]);
+
+    assert!(
+        harness.text_copy_reported(TIMEOUT),
+        "a different local copy was dropped as a rewrite of the remote's"
+    );
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn the_remote_text_copied_again_a_while_later_is_announced() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[]);
+    let harness = Harness::start();
+    harness.synchronize();
+
+    remote_text_read_locally(&harness, "remote text");
+    thread::sleep(Duration::from_secs(2));
+    writer.write(true, &[Item::Text("remote text")]);
+
+    assert!(
+        harness.text_copy_reported(TIMEOUT),
+        "a copy made long after the remote's was taken for its echo"
+    );
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn remote_text_rewritten_with_other_formats_at_once_is_announced() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[]);
+    let harness = Harness::start();
+    harness.synchronize();
+
+    remote_text_read_locally(&harness, "remote text");
+    thread::sleep(Duration::from_millis(100));
+    writer.write(true, &[Item::Text("remote text"), Item::Dib]);
+
+    assert!(
+        harness.text_copy_reported(TIMEOUT),
+        "a copy with more than the remote's formats was dropped as its echo"
+    );
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn files_alone_are_announced_as_files_only() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[Item::Text("before")]);
+    let files = TempDir::new();
+    let document = files.path().join("report.txt");
+    fs::write(&document, b"report").unwrap();
+
+    let harness = Harness::start();
+    harness.activate();
+    harness.synchronize();
+
+    // A file manager also puts the names there as text.
+    writer.write(true, &[Item::Files(&[&document]), Item::Text("report.txt")]);
+
+    let announced = harness.announcements(TIMEOUT);
+    assert_eq!(announced.len(), 1, "{:?}", describe(&announced));
+    let formats = &announced[0];
+    assert!(has_file_list(formats), "{:?}", format_names(formats));
+    assert!(
+        !has_format(formats, ClipboardFormatId::CF_DIB),
+        "{:?}",
+        format_names(formats)
+    );
+    assert!(!has_png(formats), "{:?}", format_names(formats));
+    assert!(
+        !has_format(formats, ClipboardFormatId::CF_UNICODETEXT),
+        "{:?}",
+        format_names(formats)
+    );
+    harness.assert_no_errors();
+}
+
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn an_image_alone_is_announced_as_image_formats_only() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[Item::Text("before")]);
+
+    let harness = Harness::start();
+    harness.activate();
+    harness.synchronize();
+
+    writer.write(true, &[Item::Dib, Item::Png]);
+
+    let announced = harness.announcements(TIMEOUT);
+    assert_eq!(announced.len(), 1, "{:?}", describe(&announced));
+    let formats = &announced[0];
+    assert!(
+        has_format(formats, ClipboardFormatId::CF_DIB),
+        "{:?}",
+        format_names(formats)
+    );
+    assert!(has_png(formats), "{:?}", format_names(formats));
+    assert!(!has_file_list(formats), "{:?}", format_names(formats));
+    harness.assert_no_errors();
+}
+
+// oracle: reference "ExcludeClipboardContentFromMonitorProcessing" is the format clipboard managers
+// honor to leave a copy alone.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn content_excluded_from_monitors_is_not_announced() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[Item::Text("before")]);
+
+    let harness = Harness::start();
+    // Away from the application, where an activity rule would have announced it.
+    harness.deactivate();
+    harness.synchronize();
+
+    writer.write(true, &[Item::Text("hunter2"), Item::ExcludedFromMonitors]);
+    assert!(
+        harness.announcements(QUIET * 2).is_empty(),
+        "a copy marked as excluded from monitors was announced"
+    );
+
+    // The next ordinary copy goes out again.
+    writer.write(true, &[Item::Text("ordinary")]);
+    let announced = harness.announcements(TIMEOUT);
+    assert_eq!(announced.len(), 1, "{:?}", describe(&announced));
+    harness.assert_no_errors();
+}
+
+/// A writer that never pauses long enough for a quiet moment still gets announced: the wait for
+/// one is capped.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn a_continuous_writer_is_announced_before_it_stops() {
+    if !enabled() {
+        return;
+    }
+
+    let writer = ClipboardWriter::new();
+    writer.write(true, &[Item::Text("before")]);
+
+    let harness = Harness::start();
+    harness.activate();
+    harness.synchronize();
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let writing = Arc::clone(&finished);
+    let started = Instant::now();
+    let continuous = thread::spawn(move || {
+        let writer = ClipboardWriter::new();
+        for count in 0..50 {
+            writer.write(true, &[Item::Text(&format!("copy {count}"))]);
+            thread::sleep(Duration::from_millis(20));
+        }
+        writing.store(true, Ordering::SeqCst);
+    });
+
+    let first = harness.next_announcement(TIMEOUT);
+    let waited = started.elapsed();
+    let writer_was_done = finished.load(Ordering::SeqCst);
+    continuous.join().unwrap();
+
+    assert!(first.is_some(), "nothing was announced");
+    assert!(
+        !writer_was_done,
+        "the first announcement came only after the writer stopped ({waited:?})"
+    );
+    harness.assert_no_errors();
 }

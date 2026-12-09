@@ -25,6 +25,21 @@ pub mod ffi {
             ))
         }
 
+        /// Like `new_initiate_file_copy`, but announces `formats` next to the files in the same
+        /// format list, such as an image on the clipboard beside the files (`CF_DIB`, "PNG").
+        /// Requests for the extra formats arrive as `FormatDataRequested` events.
+        pub fn new_initiate_file_copy_with_formats(
+            files: &FileDescriptorList,
+            formats: &ClipboardFormatIterator,
+        ) -> Box<ClipboardMessage> {
+            Box::new(ClipboardMessage(
+                ironrdp::cliprdr::backend::ClipboardMessage::SendInitiateFileCopyWithFormats {
+                    files: files.0.clone(),
+                    formats: formats.0.clone(),
+                },
+            ))
+        }
+
         /// Asks the remote for the size of file `index` of its file list (`size_request`), or for
         /// `requested_size` bytes of it from `position`. `data_id` is the lock of the file list,
         /// used when `has_data_id`. The answer arrives as a `FileContentsResponse` event with the

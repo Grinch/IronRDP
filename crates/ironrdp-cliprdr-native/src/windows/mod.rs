@@ -341,16 +341,17 @@ impl WinClipboard {
         })
     }
 
-    /// Announces the local clipboard to the remote, as if it had changed while another application was in front.
+    /// Announces the local clipboard to the remote.
     ///
-    /// A change of the clipboard while the application's window is active is taken for a copy
-    /// made on the remote and not announced, which is right for what the remote itself put there
-    /// but misses what the embedder copies on its own, such as a "Copy" button's text. After
-    /// writing the clipboard, the embedder calls this.
+    /// Changes of the clipboard are announced on their own, whichever application made them. This
+    /// is for an embedder that wants what it just wrote to go out without waiting for the change
+    /// notification, such as after a "Copy" button. It joins a burst of changes being waited out,
+    /// so the clipboard still goes out once.
     ///
-    /// Nothing is sent if the clipboard holds what the remote copied, or was already announced.
-    /// The announcement runs on the thread of the clipboard window, once its message loop gets to
-    /// it: this only posts a message, so it can be called from any thread.
+    /// Nothing is sent if the clipboard holds what the remote copied, is marked as not to be
+    /// processed by clipboard monitors (as password managers do), or was already announced. The
+    /// announcement runs on the thread of the clipboard window, once its message loop gets to it:
+    /// this only posts a message, so it can be called from any thread.
     ///
     /// # Errors
     ///

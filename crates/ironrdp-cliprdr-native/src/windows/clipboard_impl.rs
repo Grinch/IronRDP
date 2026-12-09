@@ -1,10 +1,14 @@
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::ffi::c_void;
+use core::hash::{Hash as _, Hasher as _};
 use core::ptr::with_exposed_provenance;
-use std::collections::HashSet;
+use core::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::hash::DefaultHasher;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use ironrdp_cliprdr::backend::ClipboardMessage;
 use ironrdp_cliprdr::pdu::{
@@ -20,8 +24,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Ole::{OleGetClipboard, OleSetClipboard, OleUninitialize};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
-    WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
+    KillTimer, SetTimer, WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
 };
 use windows::core::{HRESULT, Interface as _};
 
@@ -49,12 +52,95 @@ const HELD_UPDATE_CHECK_MS: u32 = 500;
 /// Checks whether the remote gave up on files it was reading from here.
 const IDT_UPLOAD_CHECK: usize = 3;
 const UPLOAD_CHECK_MS: u32 = 1_000;
+/// Waits for a burst of local clipboard changes to end before reading the clipboard.
+const IDT_CLIPBOARD_SETTLE: usize = 4;
+/// Applications often write the clipboard in several `OpenClipboard` sessions a few milliseconds
+/// apart, such as an image and then the file it was saved to: the clipboard is read once nothing
+/// has changed for this long.
+const SETTLE_QUIET: Duration = Duration::from_millis(30);
+/// The longest a burst is waited out, counted from its first change, so that a writer that never
+/// pauses is still announced.
+const SETTLE_CAP: Duration = Duration::from_millis(250);
+/// Clipboard managers and history skip content that carries this format; password managers set
+/// it on what they copy.
+const EXCLUDE_FROM_MONITORS_FORMAT: &str = "ExcludeClipboardContentFromMonitorProcessing";
+/// Clipboard managers put back what they read right after it changed. A change this soon after
+/// the remote's data reached the clipboard (was put there, or fetched by an application) that
+/// holds the same data is that, not a copy (see [`WinClipboardImpl::looks_like_remote_rewrite`]).
+const REWRITE_WINDOW: Duration = Duration::from_secs(1);
+/// Remote data larger than this is not remembered, so a rewrite of it is announced.
+const FINGERPRINT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Files found on the local clipboard, before they are turned into a [`LocalFileSource`].
 enum LocalClipboardFiles {
     Paths(Vec<PathBuf>),
     /// `FileGroupDescriptorW` and `FileContents` from another application.
     Virtual,
+}
+
+/// What the remote last offered, kept to tell its data from a copy when it comes back from
+/// another application that rewrote the clipboard.
+struct RemoteOffer {
+    /// The offered formats as local ids, as [`rewrite_format_set`] lists them.
+    formats: HashSet<ClipboardFormatId>,
+    /// What the remote sent for `CF_UNICODETEXT` and `CF_DIB`, once fetched.
+    data: HashMap<ClipboardFormatId, DataFingerprint>,
+    /// When the offer was put on the clipboard, or data for it last fetched.
+    at: Instant,
+}
+
+/// The data of a clipboard format, boiled down to compare it with what another application wrote.
+#[derive(Clone, Copy)]
+struct DataFingerprint {
+    len: usize,
+    hash: u64,
+}
+
+impl DataFingerprint {
+    /// `None` for formats other than `CF_UNICODETEXT` and `CF_DIB`, and for data too large to
+    /// be worth hashing.
+    fn of(format: ClipboardFormatId, data: &[u8]) -> Option<Self> {
+        if data.len() > FINGERPRINT_MAX_BYTES {
+            return None;
+        }
+
+        let significant = significant_data(format, data)?;
+        Some(Self {
+            len: significant.len(),
+            hash: hash_bytes(significant),
+        })
+    }
+
+    fn matches(&self, format: ClipboardFormatId, data: &[u8]) -> bool {
+        significant_data(format, data)
+            .is_some_and(|significant| significant.len() == self.len && hash_bytes(significant) == self.hash)
+    }
+}
+
+/// The part of `data` that is the value of `format`: text ends at its null terminator, and a
+/// bitmap is cut after its last nonzero byte, as a global memory block may be rounded up in size
+/// and a writer may leave its terminator out.
+fn significant_data(format: ClipboardFormatId, data: &[u8]) -> Option<&[u8]> {
+    let end = match format {
+        ClipboardFormatId::CF_UNICODETEXT => data
+            .chunks_exact(2)
+            .take_while(|unit| *unit != [0, 0])
+            .count()
+            .checked_mul(2)?,
+        ClipboardFormatId::CF_DIB => data
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(0, |last| last.saturating_add(1)),
+        _ => return None,
+    };
+
+    data.get(..end)
+}
+
+fn hash_bytes(data: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Internal implementation of the clipboard processing logic.
@@ -84,6 +170,8 @@ pub(crate) struct WinClipboardImpl {
     held_update: bool,
     upload_watch: UploadWatch,
     upload_check_running: bool,
+    /// The remote's last copy, if it went on the clipboard as formats of its own (not files).
+    remote_offer: Option<RemoteOffer>,
 }
 
 impl WinClipboardImpl {
@@ -126,6 +214,7 @@ impl WinClipboardImpl {
             held_update: false,
             upload_watch: UploadWatch::default(),
             upload_check_running: false,
+            remote_offer: None,
         }
     }
 
@@ -160,6 +249,56 @@ impl WinClipboardImpl {
         self.remote_data_object.as_ref().is_some_and(is_current_ole_clipboard)
     }
 
+    /// Whether the clipboard, which no longer holds the remote's data, holds that data put back by
+    /// another application: clipboard managers rewrite what they read, and announcing it would
+    /// send the remote's own copy back to it, where a manager of its own can do the same again.
+    ///
+    /// It is only taken for the remote's data when all of these hold, and any doubt means no:
+    /// - the remote's last copy was formats of its own (not files), and the change came within
+    ///   [`REWRITE_WINDOW`] of the data reaching the clipboard, `changed_at` being the first change
+    ///   of the burst;
+    /// - the clipboard's formats, filtered as an announcement's are, are the ones the remote offered;
+    /// - it holds text or a bitmap, and every such format has the data the remote sent for it.
+    fn looks_like_remote_rewrite(&self, changed_at: Instant) -> bool {
+        let Some(offer) = &self.remote_offer else {
+            return false;
+        };
+
+        if changed_at.saturating_duration_since(offer.at) > REWRITE_WINDOW {
+            return false;
+        }
+
+        // Left open for a moment by the writer, perhaps: announcing then is the safe side.
+        let Ok(mut clipboard) = OwnedOsClipboard::new(self.window) else {
+            return false;
+        };
+        let Ok(mut formats) = clipboard.enum_available_formats() else {
+            return false;
+        };
+        formats.retain(is_portable_format);
+        let local_formats = rewrite_format_set(formats.iter().map(|format| format.id()).collect());
+        if local_formats.is_empty() || local_formats != offer.formats {
+            return false;
+        }
+
+        let mut compared = false;
+        for format in [ClipboardFormatId::CF_UNICODETEXT, ClipboardFormatId::CF_DIB] {
+            if !local_formats.contains(&format) {
+                continue;
+            }
+
+            let matches = offer.data.get(&format).is_some_and(|fingerprint| {
+                ClipboardDataRef::get(&clipboard, format).is_some_and(|data| fingerprint.matches(format, data.data()))
+            });
+            if !matches {
+                return false;
+            }
+            compared = true;
+        }
+
+        compared
+    }
+
     fn on_format_data_request(&mut self, request: &FormatDataRequest) -> WinCliprdrResult<Option<ClipboardMessage>> {
         // Get data from the clipboard and send event to the main event loop
         let clipboard = OwnedOsClipboard::new(self.window)?;
@@ -178,6 +317,7 @@ impl WinClipboardImpl {
     }
 
     fn on_format_data_response(
+        &mut self,
         requested_local_format: ClipboardFormatId,
         response: &FormatDataResponse<'_>,
     ) -> WinCliprdrResult<()> {
@@ -191,6 +331,13 @@ impl WinClipboardImpl {
         // owner, so we can safely assume that calling `ClipboardData::render` is safe.
         unsafe {
             render_format(requested_local_format, response.data())?;
+        }
+
+        if let Some(offer) = &mut self.remote_offer {
+            offer.at = Instant::now();
+            if let Some(fingerprint) = DataFingerprint::of(requested_local_format, response.data()) {
+                offer.data.insert(requested_local_format, fingerprint);
+            }
         }
 
         Ok(())
@@ -215,10 +362,14 @@ impl WinClipboardImpl {
 
         if let Some(source) = files.and_then(|files| self.local_file_source(files)) {
             let descriptors = source.descriptors();
-            debug!(file_count = descriptors.len(), "Offering local files to the remote");
             self.local_files.offer(Some(Rc::new(source)));
             // An image saved to a file is on the clipboard as a picture too: offer both.
             let image_formats = image_formats_beside_files(&formats);
+            debug!(
+                file_count = descriptors.len(),
+                formats = ?format_names(&image_formats),
+                "Announced local files to the remote"
+            );
             if image_formats.is_empty() {
                 return Ok(Some(ClipboardMessage::SendInitiateFileCopy(descriptors)));
             }
@@ -237,6 +388,8 @@ impl WinClipboardImpl {
         let mut filtered_format_ids = formats.iter().map(|f| f.id()).collect::<HashSet<_, _>>();
         filter_format_ids(&mut filtered_format_ids);
         formats.retain(|format| filtered_format_ids.contains(&format.id()));
+
+        debug!(file_count = 0, formats = ?format_names(&formats), "Announced local clipboard formats to the remote");
 
         Ok(Some(ClipboardMessage::SendInitiateCopy(formats)))
     }
@@ -345,7 +498,7 @@ impl WinClipboardImpl {
     fn on_render_format(&mut self, format: ClipboardFormatId) -> WinCliprdrResult<Option<ClipboardMessage>> {
         // Owning clipboard is not required when processing `WM_RENDERFORMAT` message
         if let Some(response) = self.get_remote_format_data(format)? {
-            Self::on_format_data_response(format, &response)?;
+            self.on_format_data_response(format, &response)?;
         }
 
         Ok(None)
@@ -391,7 +544,7 @@ impl WinClipboardImpl {
 
         for format in formats {
             if let Some(response) = self.get_remote_format_data(format)? {
-                Self::on_format_data_response(format, &response)?;
+                self.on_format_data_response(format, &response)?;
             }
         }
 
@@ -404,6 +557,7 @@ impl WinClipboardImpl {
         generation: u64,
     ) -> WinCliprdrResult<Option<ClipboardMessage>> {
         self.available_formats_on_remote.clear();
+        self.remote_offer = None;
 
         // Clear previous format mapping
         self.remote_format_registry.clear();
@@ -438,11 +592,19 @@ impl WinClipboardImpl {
         clipboard.clear()?;
         self.remote_data_object = None;
 
+        let offered_formats = rewrite_format_set(local_format_ids.clone());
+
         for format in local_format_ids.into_iter() {
             clipboard.delay_render(format)?;
             // Store available format for `WM_RENDERALLFORMATS` processing.
             self.available_formats_on_remote.push(format);
         }
+
+        self.remote_offer = Some(RemoteOffer {
+            formats: offered_formats,
+            data: HashMap::new(),
+            at: Instant::now(),
+        });
 
         Ok(None)
     }
@@ -561,6 +723,7 @@ impl WinClipboardImpl {
         self.upload_watch.clear();
         self.update_upload_check();
         self.channel_ready = false;
+        self.remote_offer = None;
         self.transport.start_session();
         self.local_files.clear();
         // Its files belong to the previous channel and can't be fetched anymore.
@@ -774,6 +937,17 @@ impl WinClipboardImpl {
     }
 }
 
+/// The names of `formats` for logs, with the id for one that has none.
+fn format_names(formats: &[ClipboardFormat]) -> Vec<String> {
+    formats
+        .iter()
+        .map(|format| match format.name() {
+            Some(name) => name.value().to_owned(),
+            None => format!("#{}", format.id().value()),
+        })
+        .collect()
+}
+
 fn filter_format_ids(formats: &mut HashSet<ClipboardFormatId>) {
     let has_non_utf16_formats =
         formats.contains(&ClipboardFormatId::CF_TEXT) || formats.contains(&ClipboardFormatId::CF_OEMTEXT);
@@ -787,6 +961,19 @@ fn filter_format_ids(formats: &mut HashSet<ClipboardFormatId>) {
         formats.remove(&ClipboardFormatId::CF_TEXT);
         formats.remove(&ClipboardFormatId::CF_OEMTEXT);
     }
+}
+
+/// The formats of a clipboard that are compared with what the remote offered: those an
+/// announcement lists, without what Windows adds on its own: the `CF_LOCALE` that comes with
+/// text, and the `CF_DIBV5` beside a `CF_DIB`. Which of the two bitmap formats came first isn't
+/// known for the remote's, so both sides leave out `CF_DIBV5` whenever `CF_DIB` is there.
+fn rewrite_format_set(mut formats: HashSet<ClipboardFormatId>) -> HashSet<ClipboardFormatId> {
+    filter_format_ids(&mut formats);
+    formats.remove(&ClipboardFormatId::CF_LOCALE);
+    if formats.contains(&ClipboardFormatId::CF_DIB) {
+        formats.remove(&ClipboardFormatId::CF_DIBV5);
+    }
+    formats
 }
 
 fn file_format_ids() -> Option<FileFormatIds> {
@@ -821,13 +1008,16 @@ fn is_current_ole_clipboard(data_object: &IDataObject) -> bool {
 /// freed under it, even when the clipboard is dropped from within one of its calls.
 pub(crate) struct ClipboardWindowState {
     inner: UnsafeCell<WinClipboardImpl>,
+    window: HWND,
     busy: Cell<bool>,
-    window_is_active: Cell<bool>,
+    /// When the burst of changes being waited out began; `None` when no change is waiting.
+    settle_started: Cell<Option<Instant>>,
     /// The clipboard's sequence number when a change was last sent to the remote; zero before any.
     announced_sequence: Cell<u32>,
+    /// Local id of the format that keeps a copy from clipboard monitors; `None` if it couldn't be registered.
+    exclude_from_monitors: Option<u32>,
     missed_backend_events: Cell<u32>,
-    missed_clipboard_update: Cell<bool>,
-    missed_announce: Cell<bool>,
+    missed_settle_timer: Cell<bool>,
     missed_retry_timer: Cell<bool>,
     missed_render_formats: RefCell<Vec<ClipboardFormatId>>,
     /// The clipboard was dropped while a handler was busy: the outermost one tears it down.
@@ -837,22 +1027,15 @@ pub(crate) struct ClipboardWindowState {
 
 impl ClipboardWindowState {
     pub(crate) fn new(inner: WinClipboardImpl) -> Self {
-        // A background clipboard host may never receive an activation message.
-        let mut foreground_process = 0;
-        // SAFETY: GetForegroundWindow has no preconditions.
-        let foreground_window = unsafe { GetForegroundWindow() };
-        // SAFETY: The output is writable; a missing foreground window leaves the process ID at zero.
-        unsafe { GetWindowThreadProcessId(foreground_window, Some(&mut foreground_process)) };
-        let window_is_active = foreground_process == std::process::id();
-
         Self {
+            window: inner.window,
             inner: UnsafeCell::new(inner),
             busy: Cell::new(false),
-            window_is_active: Cell::new(window_is_active),
+            settle_started: Cell::new(None),
             announced_sequence: Cell::new(0),
+            exclude_from_monitors: register_format_name(EXCLUDE_FROM_MONITORS_FORMAT).map(|id| id.value()),
             missed_backend_events: Cell::new(0),
-            missed_clipboard_update: Cell::new(false),
-            missed_announce: Cell::new(false),
+            missed_settle_timer: Cell::new(false),
             missed_retry_timer: Cell::new(false),
             missed_render_formats: RefCell::new(Vec::new()),
             teardown_requested: Cell::new(false),
@@ -878,10 +1061,8 @@ impl ClipboardWindowState {
             if self.missed_backend_events.get() != 0 {
                 self.missed_backend_events.set(self.missed_backend_events.get() - 1);
                 ctx.handle_backend_event();
-            } else if self.missed_clipboard_update.replace(false) {
-                self.on_clipboard_update(ctx);
-            } else if self.missed_announce.replace(false) {
-                self.on_announce(ctx);
+            } else if self.missed_settle_timer.replace(false) {
+                self.on_settled(ctx);
             } else if self.missed_retry_timer.replace(false) {
                 ctx.handle_retry_timer();
             } else {
@@ -898,36 +1079,85 @@ impl ClipboardWindowState {
         Some(result)
     }
 
-    fn on_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
-        // We need to send copy message from remote only when window is NOT active, because if
-        // it is active, then user wants to perform copy from remote instead. Also, we need to
-        // check that we are not the source of the clipboard change, because if we are,
-        // then we don't need to send copy message to remote.
-        if !(self.window_is_active.get() || ctx.owns_clipboard()) {
-            self.send_clipboard_update(ctx);
-        }
-    }
-
-    /// The embedder wrote the clipboard itself, which the activity rule can't tell from a change
-    /// the remote made: it is announced regardless of it.
-    fn on_announce(&self, ctx: &mut WinClipboardImpl) {
-        if ctx.owns_clipboard() {
-            return;
-        }
-
-        // Already sent for this very change: the application was not in front after all.
+    /// The clipboard changed, or the embedder says it wrote it: waits for the writer to finish.
+    ///
+    /// Applications write the clipboard in several sessions a few milliseconds apart, so the
+    /// first change of a burst isn't the whole copy. Each change restarts a short timer, up to a
+    /// cap from the first, and the clipboard is read when it fires (see [`Self::on_settled`]).
+    ///
+    /// This needs no access to the implementation, so it also runs while a handler is busy.
+    fn on_clipboard_changed(&self, what: &str) {
         // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
         let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence != 0 && sequence == self.announced_sequence.get() {
+        debug!(sequence, what, "Local clipboard change seen");
+
+        let now = Instant::now();
+        let started = match self.settle_started.get() {
+            Some(started) => started,
+            None => {
+                self.settle_started.set(Some(now));
+                now
+            }
+        };
+        let wait = SETTLE_QUIET.min(SETTLE_CAP.saturating_sub(now.saturating_duration_since(started)));
+        let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+
+        // SAFETY: `SetTimer` is always safe to call when `hwnd` is a valid window handle. Setting
+        // a timer that already exists restarts it.
+        unsafe { SetTimer(Some(self.window), IDT_CLIPBOARD_SETTLE, wait_ms, None) };
+    }
+
+    /// A burst of clipboard changes ended: announces what the clipboard holds now, unless it
+    /// can't or shouldn't go to the remote.
+    ///
+    /// Whether the application is in front plays no part: the clipboard doesn't say who copied
+    /// into it, but what it holds does. The remote's own data (`owns_clipboard`) isn't offered
+    /// back, a copy marked as to be left alone by clipboard monitors (a password) isn't offered
+    /// either, and neither is a change that was already sent, or the remote's data that a clipboard
+    /// manager put back (see [`WinClipboardImpl::looks_like_remote_rewrite`]).
+    fn on_settled(&self, ctx: &mut WinClipboardImpl) {
+        let changed_at = self.settle_started.replace(None).unwrap_or_else(Instant::now);
+        // SAFETY: `KillTimer` is always safe to call when `hwnd` is a valid window handle.
+        if let Err(error) = unsafe { KillTimer(Some(self.window), IDT_CLIPBOARD_SETTLE) } {
+            debug!(%error, "Failed to stop the clipboard settle timer");
+        }
+
+        // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+
+        if ctx.owns_clipboard() {
+            debug!(
+                sequence,
+                "Local clipboard change skipped: it holds data from the remote"
+            );
             return;
         }
 
-        self.send_clipboard_update(ctx);
-    }
+        if sequence != 0 && sequence == self.announced_sequence.get() {
+            debug!(sequence, "Local clipboard change skipped: already announced");
+            return;
+        }
 
-    fn send_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
-        // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
-        self.announced_sequence.set(unsafe { GetClipboardSequenceNumber() });
+        if self.exclude_from_monitors.is_some_and(|format| {
+            // SAFETY: `IsClipboardFormatAvailable` is always safe to call.
+            unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+        }) {
+            debug!(
+                sequence,
+                "Local clipboard change skipped: marked as excluded from clipboard monitors"
+            );
+            return;
+        }
+
+        if ctx.looks_like_remote_rewrite(changed_at) {
+            debug!(
+                sequence,
+                "Local clipboard change skipped: looks like the remote's own data rewritten locally"
+            );
+            return;
+        }
+
+        self.announced_sequence.set(sequence);
         ctx.handle_event(BackendEvent::ClipboardUpdated);
     }
 }
@@ -1021,25 +1251,14 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
             // SAFETY: `DefSubclassProc` is always safe to call in context of subclass event loop
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
-        // We need to keep track of window state to distinguish between local and remote copy
-        WM_ACTIVATE | WM_ACTIVATEAPP => {
-            state
-                .window_is_active
-                .set(wparam.0 != usize::try_from(WA_INACTIVE).expect("WA_INACTIVE fits into usize"));
-            LRESULT(0)
-        }
         // Sent by the OS when OS clipboard content is changed
         WM_CLIPBOARDUPDATE => {
-            if state.with_impl(|ctx, state| state.on_clipboard_update(ctx)).is_none() {
-                state.missed_clipboard_update.set(true);
-            }
+            state.on_clipboard_changed("update");
             LRESULT(0)
         }
         // Posted by `WinClipboard::announce_local_change`: the embedder wrote the clipboard itself.
         WM_CLIPRDR_ANNOUNCE => {
-            if state.with_impl(|ctx, state| state.on_announce(ctx)).is_none() {
-                state.missed_announce.set(true);
-            }
+            state.on_clipboard_changed("announce");
             LRESULT(0)
         }
         // Sent by the OS when delay-rendered data is requested for rendering.
@@ -1090,6 +1309,13 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
             let _ = state.with_impl(|ctx, _| ctx.handle_upload_check());
             LRESULT(0)
         }
+        // Once per burst of local changes; one missed while busy is handled when the handler returns.
+        WM_TIMER if wparam.0 == IDT_CLIPBOARD_SETTLE => {
+            if state.with_impl(|ctx, state| state.on_settled(ctx)).is_none() {
+                state.missed_settle_timer.set(true);
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == IDT_CLIPBOARD_HELD => {
             let _ = state.with_impl(|ctx, _| ctx.handle_held_timer());
             LRESULT(0)
@@ -1112,4 +1338,87 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(text: &str, terminated: bool) -> Vec<u8> {
+        text.encode_utf16()
+            .chain(terminated.then_some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    fn fingerprint(format: ClipboardFormatId, data: &[u8]) -> DataFingerprint {
+        DataFingerprint::of(format, data).expect("a format that can be compared")
+    }
+
+    #[test]
+    fn text_matches_with_or_without_its_terminator_or_padding() {
+        let remote = fingerprint(ClipboardFormatId::CF_UNICODETEXT, &utf16("remote text", true));
+
+        let mut padded = utf16("remote text", true);
+        padded.extend_from_slice(&[0; 6]);
+
+        assert!(remote.matches(ClipboardFormatId::CF_UNICODETEXT, &utf16("remote text", false)));
+        assert!(remote.matches(ClipboardFormatId::CF_UNICODETEXT, &padded));
+    }
+
+    #[test]
+    fn other_text_does_not_match() {
+        let remote = fingerprint(ClipboardFormatId::CF_UNICODETEXT, &utf16("remote text", true));
+
+        assert!(!remote.matches(ClipboardFormatId::CF_UNICODETEXT, &utf16("remote tex", true)));
+        assert!(!remote.matches(ClipboardFormatId::CF_UNICODETEXT, &utf16("remote texT", true)));
+        assert!(!remote.matches(ClipboardFormatId::CF_UNICODETEXT, &utf16("remote text and more", true)));
+        assert!(!remote.matches(ClipboardFormatId::CF_UNICODETEXT, &[]));
+    }
+
+    #[test]
+    fn a_bitmap_matches_with_padding_but_not_with_other_pixels() {
+        let mut dib = vec![40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 32, 0];
+        dib.extend_from_slice(&[0x80; 16]);
+        let remote = fingerprint(ClipboardFormatId::CF_DIB, &dib);
+
+        let mut padded = dib.clone();
+        padded.extend_from_slice(&[0; 8]);
+        let mut other = dib.clone();
+        other[20] = 0x7f;
+
+        assert!(remote.matches(ClipboardFormatId::CF_DIB, &dib));
+        assert!(remote.matches(ClipboardFormatId::CF_DIB, &padded));
+        assert!(!remote.matches(ClipboardFormatId::CF_DIB, &other));
+        assert!(!remote.matches(ClipboardFormatId::CF_DIB, &dib[..dib.len() - 1]));
+    }
+
+    #[test]
+    fn only_text_and_bitmaps_are_compared() {
+        assert!(DataFingerprint::of(ClipboardFormatId::new(0xc004), b"<html>").is_none());
+        assert!(DataFingerprint::of(ClipboardFormatId::CF_DIBV5, &[1; 8]).is_none());
+        assert!(DataFingerprint::of(ClipboardFormatId::CF_DIB, &vec![1; FINGERPRINT_MAX_BYTES + 1]).is_none());
+    }
+
+    #[test]
+    fn what_windows_adds_on_its_own_is_left_out() {
+        let set = |ids: &[ClipboardFormatId]| ids.iter().copied().collect::<HashSet<_>>();
+
+        assert_eq!(
+            rewrite_format_set(set(&[ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_DIBV5])),
+            set(&[ClipboardFormatId::CF_DIB])
+        );
+        assert_eq!(
+            rewrite_format_set(set(&[ClipboardFormatId::CF_DIBV5])),
+            set(&[ClipboardFormatId::CF_DIBV5])
+        );
+        assert_eq!(
+            rewrite_format_set(set(&[ClipboardFormatId::CF_UNICODETEXT, ClipboardFormatId::CF_TEXT])),
+            set(&[ClipboardFormatId::CF_UNICODETEXT])
+        );
+        assert_eq!(
+            rewrite_format_set(set(&[ClipboardFormatId::CF_UNICODETEXT, ClipboardFormatId::CF_LOCALE])),
+            set(&[ClipboardFormatId::CF_UNICODETEXT])
+        );
+    }
 }

@@ -1214,6 +1214,31 @@ internal static class SmokeTests
             True(Contains(frame, new byte[] { 0x09, 0, 0, 0, 0x61, 0x62, 0x63 }), "the bytes are sent for the stream");
         });
 
+        // oracle: spec MS-RDPECLIP §2.2.3.1.2 (long format name entries: a 4-byte id and a null-terminated name); mutant
+        // announcing the files without the extra formats, or the extra formats without the file group descriptor
+        yield return ("callback clipboard announces files and other formats in one format list", () =>
+        {
+            using var clipboard = CallbackCliprdr.New();
+            clipboard.EnableFileTransfer();
+            var (stage, _) = ReadyCliprdrStage(clipboard, FileClipboardCapabilities);
+
+            using var files = FileDescriptorList.New();
+            using var file = FileDescriptor.New("b.txt", "", 3, false, 0);
+            files.Push(file);
+            var formats = ClipboardFormatIterator.New();
+            formats.Push(ClipboardFormat.New(ClipboardFormatId.New(8)));
+            formats.Push(ClipboardFormat.NewNamed(ClipboardFormatId.New(0xc0aa), "PNG"));
+            using var copy = ClipboardMessage.NewInitiateFileCopyWithFormats(files, formats);
+            Equal(ClipboardMessageType.SendInitiateFileCopy, copy.MessageType, "reported as a file copy");
+
+            var frame = ToArray(stage.SubmitClipboardMessage(copy));
+            var png = new List<byte> { 0xaa, 0xc0, 0x00, 0x00 };
+            png.AddRange(System.Text.Encoding.Unicode.GetBytes("PNG\0"));
+            True(Contains(frame, System.Text.Encoding.Unicode.GetBytes("FileGroupDescriptorW\0")), "the file group descriptor is announced");
+            True(Contains(frame, new byte[] { 0x08, 0x00, 0x00, 0x00, 0x00, 0x00 }), "CF_DIB is announced");
+            True(Contains(frame, png.ToArray()), "PNG is announced");
+        });
+
         // oracle: mutant keeping the events of an earlier connection, or letting its channel queue more
         yield return ("callback clipboard forgets an earlier connection", () =>
         {

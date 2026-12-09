@@ -63,11 +63,15 @@ impl<'a> ClipboardDataRef<'a> {
 impl Drop for ClipboardDataRef<'_> {
     fn drop(&mut self) {
         // SAFETY: We always own non-null handle, so it is safe to call `GlobalUnlock` on it
+        //
+        // `GlobalUnlock` returns zero both on failure and when the lock count reached zero, which
+        // is the usual case; only an error code tells them apart.
         if let Err(err) = unsafe {
             // Handle with data, retrieved from the clipboard, should be unlocked, but not freed
             // (it's owned by the clipboard itself)
             GlobalUnlock(self.handle)
-        } {
+        } && err.code().is_err()
+        {
             tracing::error!("Failed to unlock data: {}", err)
         }
     }
