@@ -576,3 +576,62 @@ fn a_smooth_gradient_tile_round_trips_without_negative_quantization_spikes() {
         assert_eq!(actual[3], 255);
     }
 }
+
+#[test]
+fn a_batch_of_tiles_decodes_like_the_tiles_one_by_one() {
+    // The tiles of a batch are decoded in parallel; each must come out exactly as a lone decode of
+    // it does, in the order given, with a failing tile failing alone.
+    let quant = Quant::default();
+    let entropy = EntropyAlgorithm::Rlgr3;
+    let mut seed = 0x2468_ace0u32;
+    let mut planes: Vec<[Vec<u8>; 3]> = core::iter::repeat_with(|| {
+        core::array::from_fn(|_| {
+            let mut plane = [0i16; 4096];
+            for value in &mut plane {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *value = i16::try_from((seed >> 16) % 200).unwrap() - 100;
+            }
+            encode_plane(&mut plane, &quant, entropy)
+        })
+    })
+    .take(24)
+    .collect();
+    planes.push(planes[0].clone());
+
+    let mut tiles: Vec<Tile<'_>> = planes
+        .iter()
+        .enumerate()
+        .map(|(index, [y, cb, cr])| Tile {
+            y_quant_index: 0,
+            cb_quant_index: 0,
+            cr_quant_index: 0,
+            x: u16::try_from(index).unwrap(),
+            y: 0,
+            y_data: y,
+            cb_data: cb,
+            cr_data: cr,
+        })
+        .collect();
+    tiles[7].cr_quant_index = 5;
+
+    let quants = [quant];
+    let mut decoder = TileDecoder::new();
+    let expected: Vec<_> = tiles
+        .iter()
+        .map(|tile| decoder.decode(tile, &quants, entropy).map(<[u8]>::to_vec))
+        .collect();
+    let tile_refs: Vec<_> = tiles.iter().collect();
+    let batch = decoder.decode_batch(&tile_refs, &quants, entropy);
+
+    assert_eq!(batch.len(), expected.len());
+    for (index, (actual, expected)) in batch.iter().zip(&expected).enumerate() {
+        match (actual, expected) {
+            (Ok(actual), Ok(expected)) => assert!(actual == expected, "tile {index} differs"),
+            (Err(RfxDecodeError::InvalidQuantIndex { .. }), Err(RfxDecodeError::InvalidQuantIndex { .. })) => {
+                assert_eq!(index, 7);
+            }
+            _ => panic!("tile {index}: {actual:?} against {expected:?}"),
+        }
+    }
+    assert!(batch[0].as_ref().unwrap() != batch[1].as_ref().unwrap());
+}

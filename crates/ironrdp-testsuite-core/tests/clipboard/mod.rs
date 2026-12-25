@@ -3,6 +3,7 @@ mod delayed_rendering;
 mod delayed_rendering_integration;
 mod file_contents_state_machine;
 mod file_contents_validation;
+mod file_copy_with_formats;
 mod file_list_format;
 mod file_transfer_capabilities;
 mod format;

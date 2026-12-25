@@ -77,6 +77,27 @@ public partial class ActiveStage: IDisposable
         }
     }
 
+    public GraphicsCodecStats GraphicsCodecStats
+    {
+        get
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ActiveStage>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                    Raw.GraphicsCodecStats result = Raw.ActiveStage.GetGraphicsCodecStats(selfLease!.Ptr);
+                    return GraphicsCodecStats.FromFFI(result);
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
     public RdpeiInputState RdpeiInputState
     {
         get
@@ -598,6 +619,62 @@ public partial class ActiveStage: IDisposable
             finally
             {
                 selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    /// <returns>
+    /// A <c>ActiveStageOutputIterator</c> allocated on Rust side.
+    /// </returns>
+    public ActiveStageOutputIterator? EncodedResizeWithScale(uint width, uint height, uint scaleFactor)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.ActiveStage>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                var result = Raw.ActiveStage.EncodedResizeWithScale(selfLease!.Ptr, width, height, scaleFactor);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok == null ? null : new ActiveStageOutputIterator(result.Ok);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    /// <returns>
+    /// A <c>ActiveStageOutputIterator</c> allocated on Rust side.
+    /// </returns>
+    public ActiveStageOutputIterator? EncodedMonitorLayout(DisplayMonitorLayout layout)
+    {
+        unsafe
+        {
+            if (layout == null) throw new ArgumentNullException(nameof(layout));
+            BorrowLease<Raw.ActiveStage>? selfLease = null;
+            BorrowLease<Raw.DisplayMonitorLayout>? layoutLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                layoutLease = layout._diplomatHandle.Lease(BorrowKind.Shared);
+                var result = Raw.ActiveStage.EncodedMonitorLayout(selfLease!.Ptr, layoutLease!.Ptr);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok == null ? null : new ActiveStageOutputIterator(result.Ok);
+            }
+            finally
+            {
+                selfLease?.Release();
+                layoutLease?.Release();
             }
         }
     }

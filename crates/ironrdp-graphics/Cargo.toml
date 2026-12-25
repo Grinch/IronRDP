@@ -17,6 +17,10 @@ doctest = false
 # test = false
 
 [features]
+default = ["parallel"]
+# Decodes the tiles of one RemoteFX Progressive picture on the rayon thread pool.
+# Turn it off (`default-features = false`) for single-threaded targets; wasm never uses it.
+parallel = ["dep:rayon"]
 # Internal (PRIVATE!) features used to aid testing.
 # Don't rely on these whatsoever. They may disappear at any time.
 __test = ["dep:visibility"]
@@ -33,6 +37,9 @@ num-traits.workspace = true # TODO: remove
 yuv = { version = "0.8", features = ["rdp"] }
 wide = "0.7" # portable SIMD for the inverse DWT (wasm/x86/ARM); `std::simd` is still nightly-only
 visibility = { version = "0.1", optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rayon = { version = "1.12", optional = true }
 
 [dev-dependencies]
 bmp = "0.5"

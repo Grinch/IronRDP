@@ -60,6 +60,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use ironrdp_core::{Decode as _, ReadCursor, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
@@ -80,7 +81,7 @@ use crate::cache::{
     SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
 };
 use crate::compositor::{Compositor, OutputUpdate};
-use crate::decode::H264Decoder;
+use crate::decode::{DecodedFrame, H264Decoder, Yuv420Frame};
 use crate::pdu::{
     Avc420BitmapStream, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
     CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
@@ -89,6 +90,7 @@ use crate::pdu::{
     MapSurfaceToWindowPdu, PixelFormat, QueueDepth, RawCapabilitySet, SolidFillPdu, SurfaceToCachePdu,
     SurfaceToSurfacePdu, WireToSurface2Pdu,
 };
+use crate::stats::{CodecStats, rect_area};
 
 /// Upper bound on the region-clipping work of one RemoteFX command: rectangles scanned while
 /// normalizing each frame's region, plus tiles times normalized rectangles. It bounds the work a
@@ -97,8 +99,13 @@ use crate::pdu::{
 /// the same bound the RemoteFX Progressive path applies.
 const MAX_RFX_CLIPPING_WORK: usize = 1 << 20;
 
-/// Max capacity to keep for decompressed buffer when cleared.
-const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 16384; // 16 KiB
+/// Capacity the decompressed-message buffer keeps between messages.
+///
+/// A full-screen frame decompresses to a few MiB, and regrowing the buffer to that from a small
+/// capacity for every message costs a reallocation and copy at each doubling. Up to this much is
+/// kept, so steady traffic reuses one allocation, while a rare oversized message does not hold its
+/// memory for the rest of the session.
+const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 8 * 1024 * 1024;
 
 // ============================================================================
 // Surface Management
@@ -462,6 +469,8 @@ pub struct GraphicsPipelineClient {
     rfx_tiles: RfxTileDecoder,
     /// Lifetime decode failures, used to throttle diagnostics.
     dropped_updates: u64,
+    /// What the server has drawn, by codec, since this client was created.
+    codec_stats: CodecStats,
 
     decompressor: zgfx::Decompressor,
     decompressed_buffer: Vec<u8>,
@@ -502,6 +511,7 @@ impl GraphicsPipelineClient {
             rfx_decoder: RfxMessageDecoder::new(),
             rfx_tiles: RfxTileDecoder::new(),
             dropped_updates: 0,
+            codec_stats: CodecStats::default(),
             decompressor: zgfx::Decompressor::new(),
             decompressed_buffer: Vec::new(),
             state: ClientState::WaitingForConfirm,
@@ -638,6 +648,15 @@ impl GraphicsPipelineClient {
         self.dropped_updates
     }
 
+    /// Get a snapshot of what the server has drawn, by codec, since this client was created.
+    ///
+    /// The counts only grow, and a protocol reset does not clear them: subtract an earlier
+    /// snapshot to get a rate. See [`CodecStats`] for what each count includes.
+    #[must_use]
+    pub fn codec_stats(&self) -> CodecStats {
+        self.codec_stats
+    }
+
     /// Take the output-buffer regions that changed in completed frames.
     ///
     /// The client-side compositor applies every surface command (`WireToSurface1`
@@ -739,7 +758,10 @@ impl GraphicsPipelineClient {
             GfxPdu::WireToSurface2(pdu) => {
                 trace!("WireToSurface2 (progressive codec)");
                 self.handler.on_wire_to_surface2(&pdu);
-                self.handle_wire_to_surface2(pdu)?;
+                let started = Instant::now();
+                let result = self.handle_wire_to_surface2(pdu);
+                self.codec_stats.progressive.add_nanos(started.elapsed());
+                result?;
                 Ok(vec![])
             }
             GfxPdu::EndFrame(end) => self.handle_end_frame(end.frame_id),
@@ -747,8 +769,11 @@ impl GraphicsPipelineClient {
             // Surface operations
             GfxPdu::SolidFill(pdu) => {
                 trace!(surface_id = pdu.surface_id, "SolidFill");
+                self.codec_stats.count_solid_fill(&pdu.rectangles);
+                let started = Instant::now();
                 self.compositor
                     .solid_fill(pdu.surface_id, &pdu.fill_pixel, &pdu.rectangles);
+                self.codec_stats.solid_fill.add_nanos(started.elapsed());
                 self.handler.on_solid_fill(&pdu);
                 Ok(vec![])
             }
@@ -758,12 +783,16 @@ impl GraphicsPipelineClient {
                     dst = pdu.destination_surface_id,
                     "SurfaceToSurface"
                 );
+                self.codec_stats
+                    .count_surface_to_surface(&pdu.source_rectangle, pdu.destination_points.len());
+                let started = Instant::now();
                 self.compositor.surface_to_surface(
                     pdu.source_surface_id,
                     pdu.destination_surface_id,
                     &pdu.source_rectangle,
                     &pdu.destination_points,
                 );
+                self.codec_stats.surface_to_surface.add_nanos(started.elapsed());
                 self.handler.on_surface_to_surface(&pdu);
                 Ok(vec![])
             }
@@ -786,8 +815,14 @@ impl GraphicsPipelineClient {
                     surface_id = pdu.surface_id,
                     "CacheToSurface"
                 );
+                // A slot the cache doesn't hold paints nothing.
+                let tile_pixels = self.compositor.cache_tile_pixels(pdu.cache_slot).unwrap_or_default();
+                self.codec_stats
+                    .count_cache_to_surface(tile_pixels, pdu.destination_points.len());
+                let started = Instant::now();
                 self.compositor
                     .cache_to_surface(pdu.cache_slot, pdu.surface_id, &pdu.destination_points);
+                self.codec_stats.cache_to_surface.add_nanos(started.elapsed());
                 self.handler.on_cache_to_surface(&pdu);
                 Ok(vec![])
             }
@@ -1092,6 +1127,9 @@ impl GraphicsPipelineClient {
             );
         }
 
+        self.codec_stats.count_picture(pdu.codec_id, &pdu.destination_rectangle);
+
+        let started = Instant::now();
         let result = match pdu.codec_id {
             Codec1Type::Avc420 => self.decode_avc420(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::ClearCodec => {
@@ -1114,9 +1152,11 @@ impl GraphicsPipelineClient {
             }
             Codec1Type::Uncompressed => {
                 self.handle_uncompressed(pdu);
+                self.codec_stats.add_nanos(Codec1Type::Uncompressed, started.elapsed());
                 return Ok(());
             }
         };
+        self.codec_stats.add_nanos(pdu.codec_id, started.elapsed());
         if let Err(error) = result {
             self.drop_update(pdu.codec_id, pdu.surface_id, pdu.bitmap_data.len(), &error);
         }
@@ -1132,6 +1172,7 @@ impl GraphicsPipelineClient {
             .get(&pdu.surface_id)
             .ok_or_else(|| pdu_other_err!("unknown surface in WireToSurface2"))?;
         let (surface_width, surface_height) = (surface.width, surface.height);
+        self.codec_stats.count_progressive_picture();
 
         let tiles = match self.progressive_decoder.decode_bitmap(
             pdu.surface_id,
@@ -1163,6 +1204,8 @@ impl GraphicsPipelineClient {
                 bottom: tile_top + tile_height,
             };
             let mut emit_update = |destination_rectangle: ExclusiveRectangle, data: Vec<u8>| {
+                self.codec_stats
+                    .add_progressive_pixels(rect_area(&destination_rectangle));
                 let width = destination_rectangle.right - destination_rectangle.left;
                 let height = destination_rectangle.bottom - destination_rectangle.top;
                 let update = BitmapUpdate {
@@ -1246,9 +1289,9 @@ impl GraphicsPipelineClient {
         // A decoder returning YUV planes is converted with the transform MS-RDPEGFX
         // specifies, whatever matrix it would convert with itself.
         let frame = if decoder.supports_yuv420() {
-            decoder.decode_yuv420(stream.data).map(|picture| picture.to_rgba())
+            decoder.decode_yuv420(stream.data).map(Avc420Picture::Yuv)
         } else {
-            decoder.decode(stream.data)
+            decoder.decode(stream.data).map(Avc420Picture::Rgba)
         }
         .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
 
@@ -1295,6 +1338,7 @@ impl GraphicsPipelineClient {
         // the `emit_update` closure on the uncompressed path).
         let compositor = &mut self.compositor;
         let handler = &mut self.handler;
+        let stats = &mut self.codec_stats;
         let mut emit_avc420 = |destination_rectangle: ExclusiveRectangle, data: Vec<u8>| {
             let width = destination_rectangle.right - destination_rectangle.left;
             let height = destination_rectangle.bottom - destination_rectangle.top;
@@ -1314,8 +1358,10 @@ impl GraphicsPipelineClient {
             // No region metadata: fall back to the single bounding-box update,
             // copying from the frame origin. This matches the pre-#2042 behavior
             // for streams that legitimately omit regionRects.
-            let cropped_data = crop_decoded_frame(frame.data(), frame.width(), frame.height(), dest_width, dest_height);
-            emit_avc420(dest_rect.clone(), cropped_data);
+            let started = Instant::now();
+            let data = frame.crop(dest_width, dest_height);
+            stats.add_h264_convert(started.elapsed());
+            emit_avc420(dest_rect.clone(), data);
             return Ok(());
         }
 
@@ -1358,7 +1404,9 @@ impl GraphicsPipelineClient {
 
             // Copy pixels (x, y) -> (x, y): the source in the decoded frame is the
             // region's own top-left, not the frame origin.
-            let data = copy_frame_region(frame.data(), frame.width(), &clipped);
+            let started = Instant::now();
+            let data = frame.region(&clipped);
+            stats.add_h264_convert(started.elapsed());
             emit_avc420(clipped, data);
         }
         Ok(())
@@ -1465,7 +1513,12 @@ impl GraphicsPipelineClient {
             }
             let update = BitmapUpdate {
                 surface_id,
-                data: frame.to_rgba(&clipped),
+                data: {
+                    let started = Instant::now();
+                    let data = frame.to_rgba(&clipped);
+                    self.codec_stats.add_h264_convert(started.elapsed());
+                    data
+                },
                 codec_id,
                 width: clipped.right - clipped.left,
                 height: clipped.bottom - clipped.top,
@@ -1494,8 +1547,8 @@ impl GraphicsPipelineClient {
             .decode(bitmap_data, dest_width, dest_height)
             .map_err(|e| pdu_other_err!("ClearCodec decode", source: e))?;
 
-        // ClearCodec outputs BGRA; convert to RGBA for the uniform BitmapUpdate format
-        let rgba = convert_bgra_to_rgba(&bgra);
+        // ClearCodec outputs BGRA; reorder it in place to RGBA for the uniform BitmapUpdate format
+        let rgba = convert_bgra_to_rgba(bgra);
 
         let update = BitmapUpdate {
             surface_id,
@@ -1656,6 +1709,7 @@ impl GraphicsPipelineClient {
             // A tile position listed twice in one tileset is decoded once: the last occurrence is
             // the one that would remain painted.
             let mut seen = BTreeSet::new();
+            let mut visible_tiles = Vec::new();
             for tile in tile_set.tiles.iter().rev() {
                 if !seen.insert((tile.x, tile.y)) {
                     continue;
@@ -1669,42 +1723,53 @@ impl GraphicsPipelineClient {
                 if visible.is_empty() {
                     continue;
                 }
+                visible_tiles.push((tile, tile_left, tile_top, visible));
+            }
 
-                let pixels = self
+            // The tiles of a batch are decoded together, in parallel, and painted in the order above.
+            // A tile that fails ends the command after the tiles before it are painted, as when
+            // decoding them one by one.
+            for batch in visible_tiles.chunks(rfx::DECODE_BATCH_TILES) {
+                let tiles: Vec<_> = batch.iter().map(|(tile, ..)| *tile).collect();
+                let decoded = self
                     .rfx_tiles
-                    .decode(tile, &tile_set.quants, tile_set.entropy_algorithm)
-                    .map_err(|e| pdu_other_err!("RemoteFX tile decode", source: e))?;
+                    .decode_batch(&tiles, &tile_set.quants, tile_set.entropy_algorithm);
 
-                for rectangle in visible {
-                    let destination_rectangle = ExclusiveRectangle {
-                        left: rectangle.left,
-                        top: rectangle.top,
-                        right: rectangle.right + 1,
-                        bottom: rectangle.bottom + 1,
-                    };
-                    // INVARIANT: `destination_rectangle` lies within the 64x64 tile, so each edge is
-                    // at least the tile origin and at most 64 past it: the subtractions cannot
-                    // underflow and the results fit a `u16`.
-                    let local_edge = |edge: u16, origin: u32| {
-                        u16::try_from(u32::from(edge) - origin).expect("tile-local edge is at most 64")
-                    };
-                    let local = ExclusiveRectangle {
-                        left: local_edge(destination_rectangle.left, tile_left),
-                        top: local_edge(destination_rectangle.top, tile_top),
-                        right: local_edge(destination_rectangle.right, tile_left),
-                        bottom: local_edge(destination_rectangle.bottom, tile_top),
-                    };
-                    let update = BitmapUpdate {
-                        surface_id,
-                        width: destination_rectangle.right - destination_rectangle.left,
-                        height: destination_rectangle.bottom - destination_rectangle.top,
-                        destination_rectangle,
-                        codec_id: Codec1Type::RemoteFx,
-                        data: copy_frame_region(pixels, tile_size, &local),
-                    };
-                    self.compositor
-                        .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
-                    self.handler.on_bitmap_updated(&update);
+                for ((_, tile_left, tile_top, visible), pixels) in batch.iter().zip(decoded) {
+                    let pixels = pixels.map_err(|e| pdu_other_err!("RemoteFX tile decode", source: e))?;
+                    let (tile_left, tile_top) = (*tile_left, *tile_top);
+
+                    for rectangle in visible {
+                        let destination_rectangle = ExclusiveRectangle {
+                            left: rectangle.left,
+                            top: rectangle.top,
+                            right: rectangle.right + 1,
+                            bottom: rectangle.bottom + 1,
+                        };
+                        // INVARIANT: `destination_rectangle` lies within the 64x64 tile, so each edge is
+                        // at least the tile origin and at most 64 past it: the subtractions cannot
+                        // underflow and the results fit a `u16`.
+                        let local_edge = |edge: u16, origin: u32| {
+                            u16::try_from(u32::from(edge) - origin).expect("tile-local edge is at most 64")
+                        };
+                        let local = ExclusiveRectangle {
+                            left: local_edge(destination_rectangle.left, tile_left),
+                            top: local_edge(destination_rectangle.top, tile_top),
+                            right: local_edge(destination_rectangle.right, tile_left),
+                            bottom: local_edge(destination_rectangle.bottom, tile_top),
+                        };
+                        let update = BitmapUpdate {
+                            surface_id,
+                            width: destination_rectangle.right - destination_rectangle.left,
+                            height: destination_rectangle.bottom - destination_rectangle.top,
+                            destination_rectangle,
+                            codec_id: Codec1Type::RemoteFx,
+                            data: copy_frame_region(&pixels, tile_size, &local),
+                        };
+                        self.compositor
+                            .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
+                        self.handler.on_bitmap_updated(&update);
+                    }
                 }
             }
         }
@@ -1926,7 +1991,7 @@ impl GraphicsPipelineClient {
         // BitmapUpdate.data is always RGBA8888 regardless of codec -- this is
         // the convention so that handlers get a uniform pixel format.
         // Uncompressed wire format is 32-bit LE (0xAARRGGBB → bytes [B, G, R, A]).
-        let rgba_data = convert_uncompressed_to_rgba(&pdu.bitmap_data);
+        let rgba_data = convert_uncompressed_to_rgba(pdu.bitmap_data);
 
         let update = BitmapUpdate {
             surface_id: pdu.surface_id,
@@ -2000,6 +2065,7 @@ impl DvcProcessor for GraphicsPipelineClient {
                 (avc420 || !codecs.avc420) && (avc444 || !codecs.avc444)
             })
             .collect();
+        self.codec_stats.h264_offered = avc420;
         debug!(avc420, avc444, "Advertising EGFX capabilities");
         if caps.is_empty() {
             debug!(
@@ -2062,20 +2128,23 @@ fn bitmap_cache_limits(caps: &CodecCapabilities) -> (u16, usize) {
 /// taken from the stream.
 fn convert_rgb24_to_rgba(src: &[u8]) -> Vec<u8> {
     debug_assert!(src.len().is_multiple_of(3), "RGB24 input length not aligned to 3 bytes");
-    let mut dst = Vec::with_capacity(src.len() / 3 * 4);
-    for pixel in src.chunks_exact(3) {
-        dst.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 0xFF]);
+    let mut dst = vec![0; src.len() / 3 * 4];
+    for (dst, src) in dst.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+        dst.copy_from_slice(&[src[0], src[1], src[2], 0xFF]);
     }
     dst
 }
 
-fn convert_bgra_to_rgba(src: &[u8]) -> Vec<u8> {
-    debug_assert!(src.len().is_multiple_of(4), "BGRA input length not aligned to 4 bytes");
-    let mut dst = Vec::with_capacity(src.len());
-    for pixel in src.chunks_exact(4) {
-        dst.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+fn convert_bgra_to_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
+    debug_assert!(
+        pixels.len().is_multiple_of(4),
+        "BGRA input length not aligned to 4 bytes"
+    );
+    pixels.truncate(pixels.len() / 4 * 4);
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
     }
-    dst
+    pixels
 }
 
 /// Convert uncompressed 32bpp little-endian pixels to RGBA8888
@@ -2083,15 +2152,60 @@ fn convert_bgra_to_rgba(src: &[u8]) -> Vec<u8> {
 /// The wire format for uncompressed graphics is 0xAARRGGBB in a 32-bit
 /// little-endian word, which corresponds to bytes [B, G, R, A]. This
 /// reorders to [R, G, B, 0xFF], treating all pixels as fully opaque.
-fn convert_uncompressed_to_rgba(src: &[u8]) -> Vec<u8> {
-    let mut dst = Vec::with_capacity(src.len());
-    for pixel in src.chunks_exact(4) {
-        let b = pixel[0];
-        let g = pixel[1];
-        let r = pixel[2];
-        dst.extend_from_slice(&[r, g, b, 0xFF]);
+fn convert_uncompressed_to_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
+    pixels.truncate(pixels.len() / 4 * 4);
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 0xFF;
     }
-    dst
+    pixels
+}
+
+/// An AVC420 picture in the form the H.264 decoder returned it.
+///
+/// A YUV picture is converted only where it is painted, straight into each update's buffer.
+enum Avc420Picture {
+    Yuv(Yuv420Frame),
+    Rgba(DecodedFrame),
+}
+
+impl Avc420Picture {
+    fn width(&self) -> u32 {
+        match self {
+            Self::Yuv(picture) => u32::from(picture.width()),
+            Self::Rgba(frame) => frame.width(),
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::Yuv(picture) => u32::from(picture.height()),
+            Self::Rgba(frame) => frame.height(),
+        }
+    }
+
+    /// The RGBA pixels of `region`, which the caller clipped to the picture, taken from the same
+    /// coordinates; see [`copy_frame_region`].
+    fn region(&self, region: &ExclusiveRectangle) -> Vec<u8> {
+        match self {
+            Self::Yuv(picture) => picture.region_to_rgba(region),
+            Self::Rgba(frame) => copy_frame_region(frame.data(), frame.width(), region),
+        }
+    }
+
+    /// The top-left `width` by `height` RGBA pixels, cropped to the picture; see
+    /// [`crop_decoded_frame`].
+    fn crop(&self, width: u16, height: u16) -> Vec<u8> {
+        match self {
+            Self::Yuv(picture) => picture.region_to_rgba(&ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            }),
+            Self::Rgba(frame) => crop_decoded_frame(frame.data(), frame.width(), frame.height(), width, height),
+        }
+    }
 }
 
 /// Crop a decoded RGBA frame to target dimensions
@@ -2646,7 +2760,7 @@ mod tests {
             0xFF, 0x00, 0x00, 0xCC, // B=255, G=0, R=0, A=204 (blue)
             0x00, 0xFF, 0x00, 0x80, // B=0, G=255, R=0, A=128 (green)
         ];
-        let rgba = convert_bgra_to_rgba(&bgra);
+        let rgba = convert_bgra_to_rgba(bgra);
         // Expected: [R, G, B, A] per pixel
         assert_eq!(
             rgba,
@@ -2664,7 +2778,7 @@ mod tests {
             0x00, 0x80, 0xFF, 0xCC, // B=0, G=128, R=255, A=204
             0x10, 0x20, 0x30, 0x40, // B=16, G=32, R=48, A=64
         ];
-        let rgba = convert_uncompressed_to_rgba(&wire_pixels);
+        let rgba = convert_uncompressed_to_rgba(wire_pixels);
         // Expected: [R, G, B, 0xFF] per pixel (alpha forced to opaque)
         assert_eq!(rgba, vec![0xFF, 0x80, 0x00, 0xFF, 0x30, 0x20, 0x10, 0xFF]);
     }
@@ -3521,7 +3635,7 @@ mod tests {
     }
 
     impl H264Decoder for CoordinateDecoder {
-        fn decode(&mut self, _data: &[u8]) -> crate::decode::DecoderResult<crate::decode::DecodedFrame> {
+        fn decode(&mut self, _data: &[u8]) -> crate::decode::DecoderResult<DecodedFrame> {
             let (w, h) = (self.width, self.height);
             let mut data = Vec::with_capacity(usize::try_from(w * h * 4).unwrap_or(0));
             for y in 0..h {
@@ -3531,7 +3645,7 @@ mod tests {
                     data.extend_from_slice(&[px, py, 0, 0xFF]);
                 }
             }
-            Ok(crate::decode::DecodedFrame::new(data, w, h))
+            Ok(DecodedFrame::new(data, w, h))
         }
     }
 
@@ -3816,5 +3930,296 @@ mod tests {
         assert_eq!(ack.frame_id, 7);
         assert_eq!(ack.total_frames_decoded, 4);
         assert_eq!(ack.queue_depth, QueueDepth::Unavailable);
+    }
+
+    // ========================================================================
+    // Codec statistics
+    // ========================================================================
+
+    use crate::stats::CodecCount;
+
+    /// The pictures and pixels of a count; time varies from run to run.
+    fn counted(count: CodecCount) -> (u64, u64) {
+        (count.pictures, count.pixels)
+    }
+
+    fn surface_client(width: u16, height: u16) -> GraphicsPipelineClient {
+        let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width,
+                height,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .unwrap();
+        client
+    }
+
+    fn wire1(client: &mut GraphicsPipelineClient, codec_id: Codec1Type, area: (u16, u16), bitmap_data: Vec<u8>) {
+        client
+            .handle_pdu(GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+                surface_id: 1,
+                codec_id,
+                pixel_format: PixelFormat::XRgb,
+                destination_rectangle: ExclusiveRectangle {
+                    left: 10,
+                    top: 20,
+                    right: 10 + area.0,
+                    bottom: 20 + area.1,
+                },
+                bitmap_data,
+            }))
+            .unwrap();
+    }
+
+    #[test]
+    fn codec_stats_start_at_zero() {
+        let client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
+        assert_eq!(client.codec_stats(), CodecStats::default());
+        assert!(!client.codec_stats().h264_offered);
+    }
+
+    /// Every `WireToSurface1` codec has its own entry, counted by the destination rectangle's
+    /// area, including pictures that then fail to decode (these payloads are not valid streams)
+    /// and AVC444 without a decoder.
+    #[test]
+    fn codec_stats_count_each_wire_to_surface1_codec() {
+        let mut client = surface_client(200, 200);
+
+        // Uncompressed pictures decode; the others are counted though their payload is junk.
+        wire1(&mut client, Codec1Type::Uncompressed, (4, 2), vec![0; 4 * 2 * 4]);
+        wire1(&mut client, Codec1Type::Uncompressed, (1, 1), vec![0; 4]);
+        wire1(&mut client, Codec1Type::RemoteFx, (16, 16), vec![0xFF]);
+        wire1(&mut client, Codec1Type::ClearCodec, (8, 3), vec![0xFF]);
+        wire1(&mut client, Codec1Type::Planar, (5, 5), vec![0xFF]);
+        wire1(&mut client, Codec1Type::Avc420, (64, 32), vec![0xFF]);
+        wire1(&mut client, Codec1Type::Alpha, (2, 2), vec![0xFF]);
+        wire1(&mut client, Codec1Type::Avc444, (100, 50), vec![0xFF]);
+        wire1(&mut client, Codec1Type::Avc444v2, (30, 10), vec![0xFF]);
+        wire1(&mut client, Codec1Type::Avc444v2, (30, 10), vec![0xFF]);
+
+        let stats = client.codec_stats();
+        assert_eq!(counted(stats.uncompressed), (2, 9));
+        assert_eq!(counted(stats.remote_fx), (1, 256));
+        assert_eq!(counted(stats.clear_codec), (1, 24));
+        assert_eq!(counted(stats.planar), (1, 25));
+        assert_eq!(counted(stats.avc420), (1, 2048));
+        assert_eq!(counted(stats.alpha), (1, 4));
+        assert_eq!(counted(stats.avc444), (1, 5000));
+        assert_eq!(counted(stats.avc444v2), (2, 600));
+        assert_eq!(stats.progressive, CodecCount::default());
+        assert_eq!(stats.solid_fill, CodecCount::default());
+        assert_eq!(stats.surface_to_surface, CodecCount::default());
+        assert_eq!(stats.cache_to_surface, CodecCount::default());
+    }
+
+    /// A picture for a surface the server never created, or with a reversed rectangle, is an
+    /// error and is not counted.
+    #[test]
+    fn codec_stats_skip_pictures_that_are_rejected() {
+        let mut client = surface_client(64, 64);
+
+        let unknown_surface = GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+            surface_id: 9,
+            codec_id: Codec1Type::Planar,
+            pixel_format: PixelFormat::XRgb,
+            destination_rectangle: ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            },
+            bitmap_data: vec![],
+        });
+        assert!(client.handle_pdu(unknown_surface).is_err());
+
+        let reversed = GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+            surface_id: 1,
+            codec_id: Codec1Type::Planar,
+            pixel_format: PixelFormat::XRgb,
+            destination_rectangle: ExclusiveRectangle {
+                left: 8,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            },
+            bitmap_data: vec![],
+        });
+        assert!(client.handle_pdu(reversed).is_err());
+
+        assert_eq!(client.codec_stats(), CodecStats::default());
+    }
+
+    /// With a decoder, AVC420 pictures decode and count the same way.
+    #[test]
+    fn codec_stats_count_decoded_avc420() {
+        let mut client = GraphicsPipelineClient::new(
+            Box::new(TestHandler),
+            Some(Box::new(CoordinateDecoder { width: 64, height: 64 })),
+        );
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width: 100,
+                height: 100,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .unwrap();
+
+        let region = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        let bitmap_data = encode_avc420_wire(&[region]);
+        client
+            .handle_pdu(GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+                surface_id: 1,
+                codec_id: Codec1Type::Avc420,
+                pixel_format: PixelFormat::XRgb,
+                destination_rectangle: ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 16,
+                    bottom: 16,
+                },
+                bitmap_data,
+            }))
+            .unwrap();
+
+        assert_eq!(client.dropped_updates, 0);
+        assert_eq!(counted(client.codec_stats().avc420), (1, 256));
+        let stats = client.codec_stats();
+        assert!(stats.avc420.nanos > 0, "decoding takes time");
+        assert!(stats.h264_convert_nanos > 0, "so does converting the picture");
+        assert!(
+            stats.h264_convert_nanos <= stats.avc420.nanos,
+            "conversion is part of the decode time"
+        );
+        assert_eq!(stats.avc444.nanos, 0);
+        assert_eq!(client.codec_stats().avc444, CodecCount::default());
+    }
+
+    /// Progressive counts one picture per `WireToSurface2` and the area of the tiles it decoded.
+    #[test]
+    fn codec_stats_count_progressive_pictures_and_decoded_pixels() {
+        let mut client = progressive_client();
+
+        wire_progressive(&mut client, progressive_tile_stream(0, 0, rect(8, 12, 16, 20), 0)).unwrap();
+        assert_eq!(client.dropped_updates, 0);
+        assert_eq!(counted(client.codec_stats().progressive), (1, 16 * 20));
+
+        // A stream with no tiles is a picture that covers nothing.
+        wire_progressive(&mut client, vec![0xFF; 3]).unwrap();
+        assert_eq!(counted(client.codec_stats().progressive), (2, 16 * 20));
+
+        assert_eq!(client.codec_stats().avc420, CodecCount::default());
+        assert_eq!(client.codec_stats().remote_fx, CodecCount::default());
+    }
+
+    #[test]
+    fn codec_stats_count_fills_and_copies() {
+        let mut client = surface_client(64, 64);
+        let area = |left, top, right, bottom| ExclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        };
+
+        client
+            .handle_pdu(GfxPdu::SolidFill(SolidFillPdu {
+                surface_id: 1,
+                fill_pixel: crate::pdu::Color {
+                    b: 1,
+                    g: 2,
+                    r: 3,
+                    xa: 0,
+                },
+                rectangles: vec![area(0, 0, 10, 10), area(20, 20, 24, 22)],
+            }))
+            .unwrap();
+        assert_eq!(counted(client.codec_stats().solid_fill), (1, 108));
+
+        client
+            .handle_pdu(GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                source_surface_id: 1,
+                destination_surface_id: 1,
+                source_rectangle: area(0, 0, 8, 4),
+                destination_points: vec![crate::pdu::Point { x: 10, y: 10 }, crate::pdu::Point { x: 30, y: 30 }],
+            }))
+            .unwrap();
+        assert_eq!(counted(client.codec_stats().surface_to_surface), (1, 64));
+
+        // The cache tile's size comes from the slot, not the PDU.
+        client
+            .handle_pdu(GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                surface_id: 1,
+                cache_key: 5,
+                cache_slot: 3,
+                source_rectangle: area(0, 0, 6, 5),
+            }))
+            .unwrap();
+        let paste = |slot| {
+            GfxPdu::CacheToSurface(CacheToSurfacePdu {
+                cache_slot: slot,
+                surface_id: 1,
+                destination_points: vec![
+                    crate::pdu::Point { x: 0, y: 0 },
+                    crate::pdu::Point { x: 10, y: 0 },
+                    crate::pdu::Point { x: 20, y: 0 },
+                ],
+            })
+        };
+        client.handle_pdu(paste(3)).unwrap();
+        assert_eq!(counted(client.codec_stats().cache_to_surface), (1, 90));
+
+        // An empty slot paints nothing, but is still a command.
+        client.handle_pdu(paste(4)).unwrap();
+        assert_eq!(counted(client.codec_stats().cache_to_surface), (2, 90));
+
+        // Surface and cache commands are not pictures.
+        let stats = client.codec_stats();
+        assert_eq!(stats.uncompressed, CodecCount::default());
+        assert_eq!(stats.progressive, CodecCount::default());
+    }
+
+    #[test]
+    fn codec_stats_say_whether_h264_was_offered() {
+        let mut without = GraphicsPipelineClient::new(Box::new(TestHandler), None);
+        without.start(1).unwrap();
+        assert!(!without.codec_stats().h264_offered);
+
+        let mut with = GraphicsPipelineClient::new(
+            Box::new(TestHandler),
+            Some(Box::new(CoordinateDecoder { width: 8, height: 8 })),
+        );
+        assert!(
+            !with.codec_stats().h264_offered,
+            "nothing is offered before the channel opens"
+        );
+        with.start(1).unwrap();
+        assert!(with.codec_stats().h264_offered);
+    }
+
+    /// The counts describe the session, so a protocol reset or a reopened channel keeps them.
+    #[test]
+    fn codec_stats_survive_a_channel_restart() {
+        let mut client = surface_client(64, 64);
+        wire1(&mut client, Codec1Type::Planar, (4, 4), vec![0xFF]);
+        client.start(1).unwrap();
+        client.close(1);
+        client.start(2).unwrap();
+        client
+            .handle_pdu(GfxPdu::ResetGraphics(crate::pdu::ResetGraphicsPdu {
+                width: 64,
+                height: 64,
+                monitors: vec![],
+            }))
+            .unwrap();
+
+        assert_eq!(counted(client.codec_stats().planar), (1, 16));
     }
 }

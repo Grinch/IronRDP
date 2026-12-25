@@ -15,6 +15,7 @@ mod os_clipboard;
 mod remote_format_registry;
 mod shared;
 mod transport;
+mod upload_watch;
 mod utils;
 
 use std::rc::Rc;
@@ -49,8 +50,13 @@ const WM_CLIPRDR_BACKEND_EVENT: u32 = WM_USER;
 /// Posted by a [`WinClipboard`] dropped on another thread than its own, with its reference to the
 /// window state as `lparam`.
 const WM_CLIPRDR_RELEASE: u32 = WM_USER + 1;
+/// Posted by [`WinClipboard::announce_local_change`]: the embedder wrote the clipboard itself.
+const WM_CLIPRDR_ANNOUNCE: u32 = WM_USER + 2;
 
 pub type WinCliprdrResult<T> = Result<T, WinCliprdrError>;
+
+/// How the message of [`WinCliprdrError::RemoteStoppedReading`] starts, for embedders to recognize it.
+pub(crate) const REMOTE_STOPPED_READING: &str = "the remote stopped reading the files copied from here";
 
 #[derive(Debug)]
 pub enum WinCliprdrError {
@@ -66,6 +72,9 @@ pub enum WinCliprdrError {
     Alloc,
     DataReceiveTimeout,
     RenderFormat,
+    /// The remote stopped reading files copied from here when something was copied on it: Windows
+    /// servers abandon such a paste. The message starts with [`REMOTE_STOPPED_READING`].
+    RemoteStoppedReading,
     WinAPI(Error),
 }
 
@@ -86,6 +95,10 @@ impl core::fmt::Display for WinCliprdrError {
             WinCliprdrError::Alloc => write!(f, "failed to allocate global memory"),
             WinCliprdrError::DataReceiveTimeout => write!(f, "failed to receive data from remote clipboard"),
             WinCliprdrError::RenderFormat => write!(f, "failed to render clipboard format"),
+            WinCliprdrError::RemoteStoppedReading => write!(
+                f,
+                "{REMOTE_STOPPED_READING}: something was copied there while it was pasting them"
+            ),
             WinCliprdrError::WinAPI(_error) => write!(f, "WinAPI error"),
         }
     }
@@ -106,6 +119,7 @@ impl core::error::Error for WinCliprdrError {
             WinCliprdrError::Alloc => None,
             WinCliprdrError::DataReceiveTimeout => None,
             WinCliprdrError::RenderFormat => None,
+            WinCliprdrError::RemoteStoppedReading => None,
             WinCliprdrError::WinAPI(error) => Some(error),
         }
     }
@@ -325,6 +339,28 @@ impl WinClipboard {
             thread_id: unsafe { GetCurrentThreadId() },
             _thread_marker: Default::default(),
         })
+    }
+
+    /// Announces the local clipboard to the remote.
+    ///
+    /// Changes of the clipboard are announced on their own, whichever application made them. This
+    /// is for an embedder that wants what it just wrote to go out without waiting for the change
+    /// notification, such as after a "Copy" button. It joins a burst of changes being waited out,
+    /// so the clipboard still goes out once.
+    ///
+    /// Nothing is sent if the clipboard holds what the remote copied, is marked as not to be
+    /// processed by clipboard monitors (as password managers do), or was already announced. The
+    /// announcement runs on the thread of the clipboard window, once its message loop gets to it:
+    /// this only posts a message, so it can be called from any thread.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the clipboard window is gone.
+    pub fn announce_local_change(&self) -> WinCliprdrResult<()> {
+        // SAFETY: Posting is safe from any thread; the window's thread handles the message.
+        unsafe { PostMessageW(Some(self.window), WM_CLIPRDR_ANNOUNCE, WPARAM(0), LPARAM(0))? };
+
+        Ok(())
     }
 
     /// Returns clipboard backend factory suitable for making backend instances for `CLIPRDR` SVC.

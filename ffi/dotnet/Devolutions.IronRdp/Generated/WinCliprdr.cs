@@ -195,6 +195,29 @@ public partial class WinCliprdr: IDisposable
         }
     }
 
+    /// <exception cref="IronRdpException"></exception>
+    public void AnnounceLocalChange()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.WinCliprdr>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                var result = Raw.WinCliprdr.AnnounceLocalChange(selfLease!.Ptr);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
     private void Cleanup()
     {
         unsafe

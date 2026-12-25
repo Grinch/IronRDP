@@ -121,6 +121,29 @@ pub fn omit_synthesized_dibv5(formats: &mut Vec<ClipboardFormat>) {
     }
 }
 
+/// Picks the image formats to offer next to a file list, from the formats on the clipboard.
+///
+/// Image tools put a picture (`CF_DIB`, `CF_DIBV5`, a registered "PNG") and the saved file on
+/// the clipboard together; offering only the files would keep the remote from pasting the
+/// picture. Text is left out on purpose: file managers put the file names there. The order of
+/// `formats` is kept, and a `CF_DIBV5` Windows synthesized from `CF_DIB` is left out (see
+/// [`omit_synthesized_dibv5`]).
+pub fn image_formats_beside_files(formats: &[ClipboardFormat]) -> Vec<ClipboardFormat> {
+    let mut images: Vec<ClipboardFormat> = formats
+        .iter()
+        .filter(|format| {
+            matches!(format.id(), ClipboardFormatId::CF_DIB | ClipboardFormatId::CF_DIBV5)
+                || (format.id().is_registered()
+                    && format
+                        .name()
+                        .is_some_and(|name| name.value().eq_ignore_ascii_case("PNG")))
+        })
+        .cloned()
+        .collect();
+    omit_synthesized_dibv5(&mut images);
+    images
+}
+
 /// Returns whether `format` is the file list format, which is identified by name.
 pub fn is_file_list_format(format: &ClipboardFormat) -> bool {
     format.name().map(ClipboardFormatName::value) == Some(ClipboardFormatName::FILE_LIST.value())

@@ -302,3 +302,114 @@ fn wts2_diff_requires_retained_reference() {
         Err(ProgressiveDecodeError::MissingTileReference { x_idx: 3, y_idx: 2 })
     ));
 }
+
+/// The two pictures of the real 25-tile capture that the tests below decode: its tiles all as
+/// first passes (so the difference tiles have something to refer to), then the capture itself.
+fn wts2_mixed_pictures() -> (Vec<u8>, Vec<u8>) {
+    use ironrdp_pdu::codecs::rfx::progressive::{
+        ProgressiveContextPdu, ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu, ProgressiveRegion, ProgressiveSyncPdu,
+        encode_progressive_stream,
+    };
+
+    let bytes = include_bytes!("../../test_data/egfx/haven/wts2_progressive_tile_first_mixed_25tiles.bin");
+    let GfxPdu::WireToSurface2(pdu) = decode(bytes) else {
+        panic!("expected WireToSurface2");
+    };
+    let region = decode_progressive_stream(&pdu.bitmap_data)
+        .expect("decode progressive stream")
+        .into_iter()
+        .find_map(|block| match block {
+            ProgressiveBlock::Region(region) => Some(region),
+            _ => None,
+        })
+        .expect("expected Region block");
+
+    let picture = |region: ProgressiveRegion<'_>| {
+        encode_progressive_stream(&[
+            ProgressiveBlock::Sync(ProgressiveSyncPdu),
+            ProgressiveBlock::Context(ProgressiveContextPdu {
+                context_id: 0,
+                tile_size: 0x40,
+                flags: 0x01,
+            }),
+            ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+                frame_index: 0,
+                region_count: 1,
+            }),
+            ProgressiveBlock::Region(region),
+            ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+        ])
+        .expect("encode progressive stream")
+    };
+
+    let mut first_passes = region.clone();
+    for tile in &mut first_passes.tiles {
+        if let ProgressiveTile::First(first) = tile {
+            first.flags &= !TILE_FLAG_DIFFERENCE;
+        }
+    }
+    (picture(first_passes), picture(region))
+}
+
+/// Decoding the tiles of a real REGION on several threads gives the bytes the one-at-a-time decode
+/// gives, for first passes and for the difference tiles that build on them.
+#[test]
+fn wts2_mixed_picture_decodes_identically_in_parallel() {
+    use ironrdp_graphics::progressive::ProgressiveDecoder;
+
+    let (first_passes, captured) = wts2_mixed_pictures();
+    let decode_all = |min_tiles: usize| {
+        let mut decoder = ProgressiveDecoder::new();
+        decoder.set_parallel_min_tiles(min_tiles);
+        [&first_passes, &captured, &captured].map(|stream| {
+            decoder.begin_frame();
+            let tiles = decoder
+                .decode_bitmap(0, 3, 1280, 800, stream)
+                .expect("capture should decode");
+            decoder.end_frame();
+            tiles
+                .into_iter()
+                .map(|tile| (tile.x_idx, tile.y_idx, tile.pixels, tile.update_rectangles))
+                .collect::<Vec<_>>()
+        })
+    };
+
+    let serial = decode_all(usize::MAX);
+    let parallel = decode_all(2);
+    assert_eq!(serial[0].len(), 25);
+    assert_eq!(serial[1].len(), 25);
+    assert!(serial == parallel, "parallel decode differs from the serial decode");
+    // The difference tiles really are applied on top of the first passes.
+    assert!(serial[0] != serial[1]);
+}
+
+/// Times the real capture serially and in parallel. Run with
+/// `cargo test -p ironrdp-testsuite-core --release --test main -- --ignored --nocapture wts2_mixed_picture_decode_timing`.
+#[test]
+#[ignore = "timing report, not a check"]
+#[expect(clippy::print_stdout, reason = "the timings are the output")]
+fn wts2_mixed_picture_decode_timing() {
+    use ironrdp_graphics::progressive::ProgressiveDecoder;
+
+    let (first_passes, captured) = wts2_mixed_pictures();
+    for (name, min_tiles) in [("serial", usize::MAX), ("parallel", 2)] {
+        let mut decoder = ProgressiveDecoder::new();
+        decoder.set_parallel_min_tiles(min_tiles);
+        let mut run = |stream: &[u8]| {
+            decoder
+                .decode_bitmap(0, 3, 1280, 800, stream)
+                .expect("capture should decode")
+        };
+        run(&first_passes);
+        for _ in 0..20 {
+            run(&captured);
+        }
+        let iterations = 500;
+        let started = std::time::Instant::now();
+        for _ in 0..iterations {
+            run(&captured);
+        }
+        let micros = started.elapsed().as_secs_f64() * 1e6 / f64::from(iterations);
+        println!("{name:8} {micros:8.0} us per 25-tile picture");
+    }
+}

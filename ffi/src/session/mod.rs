@@ -20,6 +20,55 @@ fn encode_slow_path_orders_update(
     Ok(update)
 }
 
+/// A snapshot of the graphics pipeline's per-codec counts; zeros while its channel is not open.
+fn graphics_codec_stats(stage: &ironrdp::session::ActiveStage) -> ffi::GraphicsCodecStats {
+    let channel = stage.get_dvc::<ironrdp_egfx::client::GraphicsPipelineClient>();
+    let available = channel.is_some();
+    let stats = channel.map(|gfx| gfx.processor().codec_stats()).unwrap_or_default();
+
+    ffi::GraphicsCodecStats {
+        available,
+        h264_offered: stats.h264_offered,
+        uncompressed_pictures: stats.uncompressed.pictures,
+        uncompressed_pixels: stats.uncompressed.pixels,
+        uncompressed_nanos: stats.uncompressed.nanos,
+        remote_fx_pictures: stats.remote_fx.pictures,
+        remote_fx_pixels: stats.remote_fx.pixels,
+        remote_fx_nanos: stats.remote_fx.nanos,
+        clear_codec_pictures: stats.clear_codec.pictures,
+        clear_codec_pixels: stats.clear_codec.pixels,
+        clear_codec_nanos: stats.clear_codec.nanos,
+        planar_pictures: stats.planar.pictures,
+        planar_pixels: stats.planar.pixels,
+        planar_nanos: stats.planar.nanos,
+        avc420_pictures: stats.avc420.pictures,
+        avc420_pixels: stats.avc420.pixels,
+        avc420_nanos: stats.avc420.nanos,
+        alpha_pictures: stats.alpha.pictures,
+        alpha_pixels: stats.alpha.pixels,
+        alpha_nanos: stats.alpha.nanos,
+        avc444_pictures: stats.avc444.pictures,
+        avc444_pixels: stats.avc444.pixels,
+        avc444_nanos: stats.avc444.nanos,
+        avc444v2_pictures: stats.avc444v2.pictures,
+        avc444v2_pixels: stats.avc444v2.pixels,
+        avc444v2_nanos: stats.avc444v2.nanos,
+        progressive_pictures: stats.progressive.pictures,
+        progressive_pixels: stats.progressive.pixels,
+        progressive_nanos: stats.progressive.nanos,
+        solid_fill_commands: stats.solid_fill.pictures,
+        solid_fill_pixels: stats.solid_fill.pixels,
+        solid_fill_nanos: stats.solid_fill.nanos,
+        surface_to_surface_commands: stats.surface_to_surface.pictures,
+        surface_to_surface_pixels: stats.surface_to_surface.pixels,
+        surface_to_surface_nanos: stats.surface_to_surface.nanos,
+        cache_to_surface_commands: stats.cache_to_surface.pictures,
+        cache_to_surface_pixels: stats.cache_to_surface.pixels,
+        cache_to_surface_nanos: stats.cache_to_surface.nanos,
+        h264_convert_nanos: stats.h264_convert_nanos,
+    }
+}
+
 #[diplomat::bridge]
 pub mod ffi {
     use std::collections::VecDeque;
@@ -69,6 +118,69 @@ pub mod ffi {
         pub multipen: bool,
         /// The server paused input transmission; pending frames are held until it resumes.
         pub suspended: bool,
+    }
+
+    /// What the server has drawn through the graphics pipeline ([MS-RDPEGFX]) since the connection
+    /// started, counted by codec. Each `_pictures` field counts drawing commands and each `_pixels`
+    /// field the pixels they cover. Each `_nanos` field is the time spent handling them: decoding and
+    /// compositing, measured on the session's read loop.
+    ///
+    /// The counts only grow, so a client gets rates by subtracting an earlier snapshot. They are all
+    /// zero, and `available` is false, until the server has opened the graphics channel.
+    /// A picture counts when it arrives, whether or not it then decodes. Progressive counts the tiles
+    /// that decoded. `SolidFill`, `SurfaceToSurface` and `CacheToSurface` commands are counted as well;
+    /// they carry no codec, and `CacheToSurface` repeats pixels the server sent earlier.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+    pub struct GraphicsCodecStats {
+        /// The graphics channel is open. False when it was never attached or the server did not open it.
+        pub available: bool,
+        /// The AVC capability sets were offered to the server, because an H.264 decoder started.
+        /// The server still decides whether to use them: check the `avc420` and `avc444` counts.
+        pub h264_offered: bool,
+        pub uncompressed_pictures: u64,
+        pub uncompressed_pixels: u64,
+        pub uncompressed_nanos: u64,
+        pub remote_fx_pictures: u64,
+        pub remote_fx_pixels: u64,
+        pub remote_fx_nanos: u64,
+        pub clear_codec_pictures: u64,
+        pub clear_codec_pixels: u64,
+        pub clear_codec_nanos: u64,
+        pub planar_pictures: u64,
+        pub planar_pixels: u64,
+        pub planar_nanos: u64,
+        /// H.264 AVC420.
+        pub avc420_pictures: u64,
+        pub avc420_pixels: u64,
+        pub avc420_nanos: u64,
+        pub alpha_pictures: u64,
+        pub alpha_pixels: u64,
+        pub alpha_nanos: u64,
+        /// H.264 AVC444.
+        pub avc444_pictures: u64,
+        pub avc444_pixels: u64,
+        pub avc444_nanos: u64,
+        /// H.264 AVC444v2.
+        pub avc444v2_pictures: u64,
+        pub avc444v2_pixels: u64,
+        pub avc444v2_nanos: u64,
+        /// RemoteFX Progressive.
+        pub progressive_pictures: u64,
+        pub progressive_pixels: u64,
+        pub progressive_nanos: u64,
+        pub solid_fill_commands: u64,
+        pub solid_fill_pixels: u64,
+        pub solid_fill_nanos: u64,
+        pub surface_to_surface_commands: u64,
+        pub surface_to_surface_pixels: u64,
+        pub surface_to_surface_nanos: u64,
+        pub cache_to_surface_commands: u64,
+        pub cache_to_surface_pixels: u64,
+        pub cache_to_surface_nanos: u64,
+        /// Nanoseconds of the `avc420` and `avc444` figures spent converting decoded YUV to RGBA; part of those
+        /// figures, not extra.
+        pub h264_convert_nanos: u64,
     }
 
     impl ActiveStageOutputIterator {
@@ -212,12 +324,12 @@ pub mod ffi {
             &mut self,
             formats: &ClipboardFormatIterator,
         ) -> Result<Box<VecU8>, Box<IronRdpError>> {
-            let formats = formats.0.clone();
             let clipboard = self
                 .0
                 .get_svc_processor_mut::<ironrdp::cliprdr::CliprdrClient>()
                 .ok_or("clipboard svc processor not found in active stage")?;
 
+            let formats = crate::clipboard::callback::local_formats(clipboard, &formats.0);
             let result = clipboard.initiate_copy(&formats)?;
 
             let frame = self.0.process_svc_processor_messages(result)?;
@@ -225,6 +337,10 @@ pub mod ffi {
             Ok(Box::new(VecU8(frame)))
         }
 
+        /// Requests the remote clipboard's data in `format_id`, returning the frame to send.
+        ///
+        /// With `CallbackCliprdr`, the answer arrives as a `FormatDataResponse` event naming
+        /// `format_id`; the frame is empty when the paste failed at once.
         pub fn initiate_clipboard_paste(
             &mut self,
             format_id: &ClipboardFormatId,
@@ -235,7 +351,7 @@ pub mod ffi {
                 .get_svc_processor_mut::<ironrdp::cliprdr::CliprdrClient>()
                 .ok_or("clipboard svc processor not found in active stage")?;
 
-            let result = clipboard.initiate_paste(format_id)?;
+            let result = crate::clipboard::callback::initiate_paste(clipboard, format_id)?;
 
             let frame = self.0.process_svc_processor_messages(result)?;
 
@@ -281,8 +397,11 @@ pub mod ffi {
             let result = match &message.0 {
                 Message::SendInitiateCopy(formats) => clipboard.initiate_copy(formats)?,
                 Message::SendInitiateFileCopy(files) => clipboard.initiate_file_copy(files.clone())?,
+                Message::SendInitiateFileCopyWithFormats { files, formats } => {
+                    clipboard.initiate_file_copy_with_formats(files.clone(), formats)?
+                }
                 Message::SendFormatData(response) => clipboard.submit_format_data(response.clone())?,
-                Message::SendInitiatePaste(format) => clipboard.initiate_paste(*format)?,
+                Message::SendInitiatePaste(format) => crate::clipboard::callback::initiate_paste(clipboard, *format)?,
                 Message::SendFileContentsRequest(request) => clipboard.request_file_contents(request.clone())?,
                 Message::SendFileContentsResponse(response) => clipboard.submit_file_contents(response.clone())?,
                 Message::Error(error) => {
@@ -343,6 +462,13 @@ pub mod ffi {
                 multipen: state.multipen,
                 suspended: state.suspended,
             }
+        }
+
+        /// What the server has drawn through the graphics pipeline so far, by codec. See
+        /// `GraphicsCodecStats`; all zero until the graphics channel opens.
+        #[diplomat::attr(auto, getter = "graphics_codec_stats")]
+        pub fn get_graphics_codec_stats(&self) -> GraphicsCodecStats {
+            super::graphics_codec_stats(&self.0)
         }
 
         /// Encodes the oldest frames pending in `touches` as one `RDPINPUT_TOUCH_EVENT_PDU` on the
@@ -489,6 +615,50 @@ pub mod ffi {
                 .transpose()?)
         }
 
+        /// Encodes a resize request like `encoded_resize`, asking the server to scale its desktop by `scale_factor`
+        /// percent, clamped to 100 to 500, with the matching device scale factor of 100, 140 or 180
+        /// ([MS-RDPEDISP] 2.2.2.2.1).
+        ///
+        /// [MS-RDPEDISP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/
+        pub fn encoded_resize_with_scale(
+            &mut self,
+            width: u32,
+            height: u32,
+            scale_factor: u32,
+        ) -> Result<Option<Box<ActiveStageOutputIterator>>, Box<IronRdpError>> {
+            let (width, height) = ironrdp::displaycontrol::pdu::MonitorLayoutEntry::adjust_display_size(width, height);
+            Ok(self
+                .0
+                .encode_resize(width, height, Some(scale_factor), None)
+                .transpose()?
+                .map(|frame| {
+                    Box::new(ActiveStageOutputIterator(
+                        vec![ironrdp::session::ActiveStageOutput::ResponseFrame(frame)].into(),
+                    ))
+                }))
+        }
+
+        /// Encodes a request for the Display Control Virtual Channel to change to the monitors of `layout`.
+        ///
+        /// The layout must have exactly one primary monitor, no overlapping monitors, and every monitor touching
+        /// another ([MS-RDPEDISP] 2.2.2.2); monitors past the server's `max_num_monitors` are dropped.
+        /// Returns `None` while `display_control_state` is not `Ready`.
+        /// Fails when the layout breaks a rule above or covers more than the server's `max_monitor_area`; keep the
+        /// current layout then.
+        ///
+        /// [MS-RDPEDISP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/
+        pub fn encoded_monitor_layout(
+            &mut self,
+            layout: &DisplayMonitorLayout,
+        ) -> Result<Option<Box<ActiveStageOutputIterator>>, Box<IronRdpError>> {
+            let layout = ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout::new(&layout.0)?;
+            Ok(self.0.encode_monitor_layout(&layout).transpose()?.map(|frame| {
+                Box::new(ActiveStageOutputIterator(
+                    vec![ironrdp::session::ActiveStageOutput::ResponseFrame(frame)].into(),
+                ))
+            }))
+        }
+
         pub fn set_fastpath_processor(
             &mut self,
             io_channel_id: u16,
@@ -600,6 +770,84 @@ pub mod ffi {
         #[diplomat::attr(auto, getter = "max_monitor_area")]
         pub fn get_max_monitor_area(&self) -> u64 {
             self.0.max_monitor_area()
+        }
+    }
+
+    /// The monitors of a DISPLAYCONTROL_MONITOR_LAYOUT_PDU ([MS-RDPEDISP] 2.2.2.2), for
+    /// `ActiveStage::encoded_monitor_layout`.
+    ///
+    /// [MS-RDPEDISP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/
+    #[diplomat::opaque_mut]
+    #[derive(Default)]
+    pub struct DisplayMonitorLayout(pub Vec<ironrdp::displaycontrol::pdu::MonitorLayoutEntry>);
+
+    impl DisplayMonitorLayout {
+        pub fn new() -> Box<DisplayMonitorLayout> {
+            Box::<DisplayMonitorLayout>::default()
+        }
+
+        /// Adds a monitor of `width` x `height` pixels with its upper-left corner at (`left`, `top`).
+        ///
+        /// Unlike `ConfigBuilder::add_monitor`, this takes a size rather than inclusive bounds, as
+        /// [MS-RDPEDISP] 2.2.2.2.1 does.
+        /// The width and height must be 200 to 8192 pixels, and an odd width is rounded down to an even one.
+        /// The primary monitor must be at (0, 0).
+        /// Fails when one of these does not hold; the layout as a whole is checked by `encoded_monitor_layout`.
+        ///
+        /// [MS-RDPEDISP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/
+        pub fn add_monitor(
+            &mut self,
+            left: i32,
+            top: i32,
+            width: u32,
+            height: u32,
+            is_primary: bool,
+        ) -> Result<(), Box<IronRdpError>> {
+            use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
+
+            let entry = if is_primary {
+                MonitorLayoutEntry::new_primary(width, height)?
+            } else {
+                MonitorLayoutEntry::new_secondary(width, height)?
+            };
+            self.0.push(entry.with_position(left, top)?);
+            Ok(())
+        }
+
+        /// Adds a monitor like `add_monitor`, scaled by `scale_factor` percent, 100 to 500, with the matching device
+        /// scale factor of 100, 140 or 180 ([MS-RDPEDISP] 2.2.2.2.1).
+        /// Fails as `add_monitor` does, or for a factor out of range.
+        ///
+        /// [MS-RDPEDISP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/
+        pub fn add_monitor_with_scale(
+            &mut self,
+            left: i32,
+            top: i32,
+            width: u32,
+            height: u32,
+            is_primary: bool,
+            scale_factor: u32,
+        ) -> Result<(), Box<IronRdpError>> {
+            use ironrdp::displaycontrol::pdu::{DeviceScaleFactor, MonitorLayoutEntry};
+
+            let entry = if is_primary {
+                MonitorLayoutEntry::new_primary(width, height)?
+            } else {
+                MonitorLayoutEntry::new_secondary(width, height)?
+            };
+            self.0.push(
+                entry
+                    .with_position(left, top)?
+                    .with_desktop_scale_factor(scale_factor)?
+                    .with_device_scale_factor(DeviceScaleFactor::from_desktop_scale_factor(scale_factor)),
+            );
+            Ok(())
+        }
+
+        /// The number of monitors added.
+        #[diplomat::attr(auto, getter = "count")]
+        pub fn get_count(&self) -> usize {
+            self.0.len()
         }
     }
 
@@ -851,6 +1099,19 @@ mod tests {
 
     use super::ffi::{ActiveStageOutput, ActiveStageOutputIterator, ActiveStageOutputType};
     use crate::error::ffi::IronRdpErrorKind;
+
+    #[test]
+    fn display_monitor_layout_rejects_monitors_the_channel_cannot_carry() {
+        let mut layout = super::ffi::DisplayMonitorLayout::new();
+
+        assert!(layout.add_monitor(10, 0, 1920, 1080, true).is_err());
+        assert!(layout.add_monitor(0, 0, 100, 1080, true).is_err());
+        assert!(layout.add_monitor(0, 0, 1920, 9000, true).is_err());
+        assert!(layout.add_monitor(0, 0, 1920, 1080, true).is_ok());
+        assert!(layout.add_monitor(-1280, 0, 1280, 1024, false).is_ok());
+        assert_eq!(layout.get_count(), 2);
+        assert!(ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout::new(&layout.0).is_ok());
+    }
 
     #[test]
     fn active_stage_output_iterator_preserves_response_frame_order() {
